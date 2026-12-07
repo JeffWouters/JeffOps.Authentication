@@ -1170,13 +1170,18 @@ Non-negotiable defaults. Each has a test.
   in `UpstreamClaims` receives the provider's answer and judges it itself.
 - **Silent step-up** (`prompt=none` with `acr_values`): when contexts are all that's missing from a sign-in that otherwise
   stands, the token server asks the sign-in's own (OpenID Connect) provider for them with `prompt=none`, once
-  (`jeffops_silent` in the return URL marks the attempt). Where the provider's session already satisfies them (Entra: the
+  (`jeffops_silent` in the return URL marks the attempt, which carries the client's `acr_values` but no `jeffops_acr_values`
+  and no `max_age`; the marker is ignored next to `prompt=login`, `max_age` or `jeffops_signed_in_after`, so a fresh
+  sign-in is never asked for silently). The provider gets the contexts as usual (Entra: `claims` with `acrs`). Where the
+  provider's session already satisfies them (Entra: the
   Conditional Access authentication context), the client gets its code with the provider's `acrs`, no page shown;
   otherwise the provider's error, any failure at the callback, or an answer still without them returns
   `interaction_required` to the client's redirect URI (through the authorize endpoint, so the client, redirect URI and
   state are checked as always), never the login page. A silent answer only adds to the browser's sign-in: same provider,
-  same login there (checked before the account is looked up, so no account is created), and the sign-in keeps its
-  original time, so `prompt=login`, `max_age` and `jeffops_signed_in_after` still ask the user. A sign-in that isn't
+  same login there, and the account is only looked up (`CompleteExternalSignInCommand.ExistingAccountOnly`: nothing is
+  created, claimed or linked); the sign-in keeps its original time and its cookie its original expiry and persistence, so
+  `prompt=login`, `max_age` and `jeffops_signed_in_after` still ask the user. Providers answer in the query (response mode
+  pinned), so the SameSite=Lax sign-in cookie reaches the callback. A sign-in that isn't
   there, must be fresh, or came through another product's provider still answers `login_required` straight away.
   Provider error answers reach the callback (OpenIddict error passthrough), which otherwise sends them to the login page.
   Top-level only: the sign-in cookie is SameSite=Lax and the pages refuse framing.

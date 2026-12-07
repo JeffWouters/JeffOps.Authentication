@@ -17,7 +17,17 @@ public static class SilentSignIn
     /// <summary>The parameter's value.</summary>
     public const string Value = "1";
 
-    /// <summary>Whether a local return URL is that of a silent sign-in.</summary>
+    /// <summary>The error of a silent answer that doesn't add to the browser's sign-in (another login, no sign-in, no account).</summary>
+    public const string Refused = "silent_sign_in_refused";
+
+    /// <summary>
+    /// Whether a local return URL is that of a silent sign-in: the marker with <c>prompt=none</c> alone, and nothing that asks for
+    /// a fresh sign-in (<c>max_age</c>, <see cref="FreshSignIn.Parameter"/>). A fresh sign-in is never asked for silently, so the
+    /// marker next to one is ignored.
+    /// </summary>
     public static bool RequestedIn(string? returnUrl) =>
-        string.Equals(ReturnUrlQuery.Value(returnUrl, Parameter), Value, StringComparison.Ordinal);
+        string.Equals(ReturnUrlQuery.Value(returnUrl, Parameter), Value, StringComparison.Ordinal)
+        && ReturnUrlQuery.Values(returnUrl, "prompt") is [var prompt] && string.Equals(prompt, "none", StringComparison.Ordinal)
+        && ReturnUrlQuery.Value(returnUrl, "max_age") is null
+        && ReturnUrlQuery.Value(returnUrl, FreshSignIn.Parameter) is null;
 }

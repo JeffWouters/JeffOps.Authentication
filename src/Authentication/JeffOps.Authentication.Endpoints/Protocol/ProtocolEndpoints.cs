@@ -145,12 +145,13 @@ internal static class ProtocolEndpoints
             return Results.Challenge(new AuthenticationProperties { RedirectUri = returnUrl }, [signInScheme]);
         }
 
-        // This request as a return URL, with prompt=none and max_age kept (checked again on the way back) and the token
-        // server's own parameters replaced by the one given.
+        // This request as a silent sign-in's return URL: prompt=none and acr_values kept (the provider is asked for those), the
+        // token server's own parameters replaced by the one given. max_age goes: it was met just now, and the sign-in keeps its time.
+        // No jeffops_acr_values either: back here, the contexts must be in the sign-in, or the client gets interaction_required.
         string ReturnUrl(string name, string value)
         {
             var parameters = (context.Request.HasFormContentType ? context.Request.Form.AsEnumerable() : context.Request.Query)
-                .Where(pair => pair.Key is not (FreshSignIn.Parameter or AuthenticationContexts.Parameter or SilentSignIn.Parameter))
+                .Where(pair => pair.Key is not (Parameters.MaxAge or FreshSignIn.Parameter or AuthenticationContexts.Parameter or SilentSignIn.Parameter))
                 .SelectMany(pair => pair.Value.Select(item => KeyValuePair.Create(pair.Key, item)))
                 .Append(KeyValuePair.Create(name, (string?)value));
             return context.Request.PathBase + context.Request.Path + QueryString.Create(parameters);

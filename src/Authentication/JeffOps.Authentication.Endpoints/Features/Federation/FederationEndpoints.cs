@@ -111,7 +111,9 @@ internal static partial class FederationEndpoints
 
         // The client asked for authentication contexts (acr_values): so does this server, of the provider. Entra takes them as
         // the claims parameter (acrs); other providers as acr_values.
-        if (AuthenticationContexts.RequestedIn(LocalOrRoot(returnUrl)) is { Count: > 0 } contexts)
+        // A silent sign-in asks for the client's own acr_values (its return URL carries no jeffops_acr_values; see SilentSignIn).
+        var local = LocalOrRoot(returnUrl);
+        if ((AuthenticationContexts.RequestedIn(local) is { Count: > 0 } requested ? requested : AuthenticationContexts.SilentlyRequestedIn(local)) is { Count: > 0 } contexts)
         {
             properties.Parameters[Parameters.AcrValues] = string.Join(' ', contexts);
             if (await IsEntraAsync(context, provider).ConfigureAwait(false))
@@ -183,6 +185,7 @@ internal static partial class FederationEndpoints
         // provider, changes nothing here: no account is created and no one is signed in.
         DateTimeOffset? silentlySignedInAt = null;
         Guid? silentAccount = null;
+        AuthenticationProperties? silentCookie = null;
         if (silent)
         {
             var current = await context.AuthenticateAsync(signInScheme).ConfigureAwait(false);
@@ -192,16 +195,19 @@ internal static partial class FederationEndpoints
                 || SignInPrincipal.SignedInAt(current.Principal, names) is not { } before
                 || !Guid.TryParse(current.Principal!.FindFirst(names.Subject)?.Value, out var account))
             {
-                return Failed("silent_sign_in_refused");
+                return Failed(SilentSignIn.Refused);
             }
 
+            // The cookie ends when the one it replaces would have: a silent round never extends the sign-in.
             (silentlySignedInAt, silentAccount) = (before, account);
+            silentCookie = new AuthenticationProperties { ExpiresUtc = current.Properties?.ExpiresUtc, IsPersistent = current.Properties?.IsPersistent ?? false };
         }
 
-        var signedIn = await completeSignIn.HandleAsync(new CompleteExternalSignInCommand(identity.Value), context.RequestAborted).ConfigureAwait(false);
+        // A silent sign-in only looks the account up (ExistingAccountOnly): it never creates, claims or links one.
+        var signedIn = await completeSignIn.HandleAsync(new CompleteExternalSignInCommand(identity.Value, silentAccount), context.RequestAborted).ConfigureAwait(false);
         if (signedIn.IsFailure || (silentAccount is { } expected && signedIn.Value.AccountId != expected))
         {
-            return Failed(signedIn.IsFailure ? signedIn.Error.Code : "silent_sign_in_refused");
+            return Failed(signedIn.IsFailure ? signedIn.Error.Code : SilentSignIn.Refused);
         }
 
         // Keep what the client being signed in to may receive of the provider's answer (its UpstreamClaims).
@@ -226,7 +232,7 @@ internal static partial class FederationEndpoints
                 .ConfigureAwait(false);
         }
 
-        await context.SignInAsync(signInScheme, signIn).ConfigureAwait(false);
+        await context.SignInAsync(signInScheme, signIn, silentCookie).ConfigureAwait(false);
 
         return Results.Redirect(returnUrl);
     }

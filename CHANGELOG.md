@@ -9,10 +9,13 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 
 - **Silent step-up** (`prompt=none` with `acr_values`): a sign-in that lacks only the requested authentication contexts
   is asked of its own provider with `prompt=none` instead of answering `login_required`; the client gets a code with the
-  provider's `acrs`, or `interaction_required`. Only for the same login at the same provider, and the sign-in's time is
-  kept, so fresh sign-ins (`prompt=login`, `max_age`) stay interactive.
+  provider's `acrs`, or `interaction_required`. Only for the same login at the same provider and its existing account
+  (never created or linked); the sign-in's time and cookie expiry are kept, so fresh sign-ins (`prompt=login`, `max_age`)
+  stay interactive. `CompleteExternalSignInCommand` gains `ExistingAccountOnly`.
 
 ### Changed
+
+- OpenID Connect providers are asked to answer in the query (`response_mode=query` pinned on every registration).
 
 - A provider's error answer at the federation callback now goes back to the login page (`error=provider_error`) instead
   of an error page (OpenIddict client error passthrough).

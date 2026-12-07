@@ -11,8 +11,12 @@ using Microsoft.Extensions.Options;
 
 namespace JeffOps.Authentication.Application.Features.Federation.CompleteExternalSignIn;
 
-/// <summary>Completes a sign-in at an external provider: finds or creates the linked account.</summary>
-public sealed record CompleteExternalSignInCommand(ExternalIdentity Identity);
+/// <summary>
+/// Completes a sign-in at an external provider: finds or creates the linked account. With <paramref name="ExistingAccountOnly"/>
+/// (a silent sign-in, <see cref="SilentSignIn"/>) only that account, already linked to this login, counts: nothing is created,
+/// claimed or linked.
+/// </summary>
+public sealed record CompleteExternalSignInCommand(ExternalIdentity Identity, Guid? ExistingAccountOnly = null);
 
 /// <summary>The account to sign in, and how strongly the user authenticated.</summary>
 public sealed record ExternalSignInResult(Guid AccountId, AuthenticationStrength Strength, bool IsNewAccount);
@@ -57,6 +61,11 @@ public sealed class CompleteExternalSignInHandler(
         var now = time.GetUtcNow();
 
         var existing = await accounts.FindByExternalLoginAsync(identity.Login, cancellationToken).ConfigureAwait(false);
+        if (command.ExistingAccountOnly is { } only && existing?.Id != only)
+        {
+            return Error.Forbidden(SilentSignIn.Refused, "This sign-in is not the one the browser has.");
+        }
+
         var domain = HomeRealm.DomainOf(identity.Email);
         var realm = domain is null ? null : await realms.FindByDomainAsync(domain, cancellationToken).ConfigureAwait(false);
         if (realm is { SsoOnly: true } && !string.Equals(realm.Provider, identity.Provider, StringComparison.OrdinalIgnoreCase)
