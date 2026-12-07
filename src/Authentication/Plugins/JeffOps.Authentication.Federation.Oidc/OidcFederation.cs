@@ -122,11 +122,21 @@ public static class OidcFederationExtensions
         client.AddEphemeralEncryptionKey().AddEphemeralSigningKey();
         client.UseDataProtection();
         client.UseSystemNetHttp();
-        client.UseAspNetCore().EnableRedirectionEndpointPassthrough();
+        // A provider's error answer reaches the callback too, which takes the user back to the login page, or a silent sign-in's
+        // client (its state's return URL) back to its own redirect URI (SilentSignIn), rather than ending on an error page.
+        client.UseAspNetCore().EnableRedirectionEndpointPassthrough().EnableErrorPassthrough();
 
         builder.Services.AddOptions<OpenIddictClientOptions>()
             .PostConfigure(options =>
             {
+                // Providers answer in the query (a top-level GET): the SameSite=Lax sign-in cookie comes along to the callback, which a
+                // cross-site form_post wouldn't carry (a silent sign-in compares the provider's answer with that sign-in).
+                foreach (var registration in options.Registrations)
+                {
+                    registration.ResponseModes.Clear();
+                    registration.ResponseModes.Add(ResponseModes.Query);
+                }
+
                 foreach (var registration in options.Registrations.Where(registration => registration.RedirectUri is not null))
                 {
                     if (!options.RedirectionEndpointUris.Contains(registration.RedirectUri!))

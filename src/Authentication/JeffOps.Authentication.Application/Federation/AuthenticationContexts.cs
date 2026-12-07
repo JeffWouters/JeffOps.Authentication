@@ -41,6 +41,13 @@ public static class AuthenticationContexts
     /// <summary>The contexts a local return URL asks the provider for (<see cref="Parameter"/>).</summary>
     public static IReadOnlyList<string> RequestedIn(string? returnUrl) => Parse(ReturnUrlQuery.Value(returnUrl, Parameter));
 
+    /// <summary>
+    /// The contexts a silent sign-in's return URL asks the provider for (<see cref="SilentSignIn"/>): the client's own
+    /// <c>acr_values</c>. Not <see cref="Parameter"/>, which would make the authorize endpoint take whatever the provider gave.
+    /// </summary>
+    public static IReadOnlyList<string> SilentlyRequestedIn(string? returnUrl) =>
+        SilentSignIn.RequestedIn(returnUrl) ? Parse(ReturnUrlQuery.Value(returnUrl, "acr_values")) : [];
+
     /// <summary>Whether the sign-in's provider reported every one of <paramref name="requested"/>.</summary>
     public static bool Satisfied(ClaimsPrincipal? signIn, IReadOnlyCollection<string> requested)
     {
@@ -78,12 +85,15 @@ public static class AuthenticationContexts
 /// <summary>Reads one parameter of a local return URL's query (as the token server builds them).</summary>
 internal static class ReturnUrlQuery
 {
-    public static string? Value(string? returnUrl, string name)
+    public static string? Value(string? returnUrl, string name) => Values(returnUrl, name).FirstOrDefault();
+
+    /// <summary>Every value of one parameter, in order.</summary>
+    public static IReadOnlyList<string> Values(string? returnUrl, string name)
     {
         var start = returnUrl?.IndexOf('?', StringComparison.Ordinal) ?? -1;
         if (returnUrl is null || start < 0)
         {
-            return null;
+            return [];
         }
 
         var query = returnUrl[(start + 1)..];
@@ -92,15 +102,16 @@ internal static class ReturnUrlQuery
             query = query[..fragment];
         }
 
+        var values = new List<string>();
         foreach (var pair in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             var separator = pair.IndexOf('=', StringComparison.Ordinal);
             if (separator > 0 && string.Equals(Uri.UnescapeDataString(pair[..separator]), name, StringComparison.Ordinal))
             {
-                return Uri.UnescapeDataString(pair[(separator + 1)..].Replace('+', ' '));
+                values.Add(Uri.UnescapeDataString(pair[(separator + 1)..].Replace('+', ' ')));
             }
         }
 
-        return null;
+        return values;
     }
 }
