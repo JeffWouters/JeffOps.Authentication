@@ -70,17 +70,38 @@ internal static class ProtocolEndpoints
         // A client limited to some providers (its own app registration and consent screen at each) gets only sign-ins that came
         // through one of them: a session from another product's registration signs in again here.
         var client = ClientProviders.Find(options.Value, request.ClientId);
-        var mustSignIn = !signedIn.Succeeded
+        var provider = SignInPrincipal.ProviderOf(signedIn.Principal);
+        var mustSignInAgain = !signedIn.Succeeded
             || (!reauthenticated && request.HasPromptValue(PromptValues.Login))
             || (!reauthenticated && request.MaxAge is { } maxAge && signedInAt is { } at && now - at > TimeSpan.FromSeconds(maxAge))
             || (freshAfter is { } after && (signedInAt is not { } since || since < after))
-            || contextsMissing
-            || !ClientProviders.Allows(client, SignInPrincipal.ProviderOf(signedIn.Principal));
+            || !ClientProviders.Allows(client, provider);
+        var mustSignIn = mustSignInAgain || contextsMissing;
+
+        // Back from a silent sign-in (SilentSignIn): the provider's answer is in the sign-in now, whatever it was.
+        var silentlyAsked = string.Equals(Single(context, SilentSignIn.Parameter), SilentSignIn.Value, StringComparison.Ordinal);
 
         IResult SignInAgain()
         {
             if (request.HasPromptValue(PromptValues.None))
             {
+                // Only authentication contexts are missing from a sign-in that otherwise stands: ask its provider for them
+                // without showing anything, once. A sign-in that must be fresh, or isn't there, is never asked for silently.
+                if (contextsMissing && !mustSignInAgain)
+                {
+                    if (silentlyAsked)
+                    {
+                        return Forbid(Errors.InteractionRequired, "The provider can't give the requested authentication context without the user.");
+                    }
+
+                    if (provider is not null && !context.RequestServices.GetServices<IExternalProviderChallenge>().Any(challenge => challenge.Handles(provider)))
+                    {
+                        var silent = ReturnUrl(SilentSignIn.Parameter, SilentSignIn.Value);
+                        var loginHint = string.IsNullOrEmpty(request.LoginHint) ? string.Empty : $"&login_hint={Uri.EscapeDataString(request.LoginHint)}";
+                        return Results.Redirect($"/signin/{Uri.EscapeDataString(provider)}?returnUrl={Uri.EscapeDataString(silent)}{loginHint}");
+                    }
+                }
+
                 return Forbid(Errors.LoginRequired, "The user is not signed in.");
             }
 
@@ -94,7 +115,7 @@ internal static class ProtocolEndpoints
                 freshAfter,
             }.Max();
             var parameters = (context.Request.HasFormContentType ? context.Request.Form.AsEnumerable() : context.Request.Query)
-                .Where(pair => pair.Key is not (Parameters.Prompt or Parameters.MaxAge or FreshSignIn.Parameter or AuthenticationContexts.Parameter))
+                .Where(pair => pair.Key is not (Parameters.Prompt or Parameters.MaxAge or FreshSignIn.Parameter or AuthenticationContexts.Parameter or SilentSignIn.Parameter))
                 .SelectMany(pair => pair.Value.Select(value => KeyValuePair.Create(pair.Key, value)))
                 .ToList();
             if (required is { } since)
@@ -122,6 +143,17 @@ internal static class ProtocolEndpoints
             }
 
             return Results.Challenge(new AuthenticationProperties { RedirectUri = returnUrl }, [signInScheme]);
+        }
+
+        // This request as a return URL, with prompt=none and max_age kept (checked again on the way back) and the token
+        // server's own parameters replaced by the one given.
+        string ReturnUrl(string name, string value)
+        {
+            var parameters = (context.Request.HasFormContentType ? context.Request.Form.AsEnumerable() : context.Request.Query)
+                .Where(pair => pair.Key is not (FreshSignIn.Parameter or AuthenticationContexts.Parameter or SilentSignIn.Parameter))
+                .SelectMany(pair => pair.Value.Select(item => KeyValuePair.Create(pair.Key, item)))
+                .Append(KeyValuePair.Create(name, (string?)value));
+            return context.Request.PathBase + context.Request.Path + QueryString.Create(parameters);
         }
 
         if (mustSignIn)

@@ -44,7 +44,8 @@ public sealed class FederationTests
         TokenServerHost upstream,
         Dictionary<string, string?>? settings = null,
         Action<OidcProviderOptions>? configureProvider = null,
-        Func<HttpMessageHandler, HttpMessageHandler>? backChannel = null)
+        Func<HttpMessageHandler, HttpMessageHandler>? backChannel = null,
+        Action<Microsoft.AspNetCore.Builder.WebApplicationBuilder>? configure = null)
     {
         var upstreamHandler = backChannel is null ? upstream.CreateHandler() : backChannel(upstream.CreateHandler());
         return TokenServerHost.StartAsync(
@@ -66,6 +67,7 @@ public sealed class FederationTests
                 // The OpenIddict client's back channel (discovery, token endpoint) goes to the upstream test server.
                 builder.Services.PostConfigureAll<HttpClientFactoryOptions>(options =>
                     options.HttpMessageHandlerBuilderActions.Add(handler => handler.PrimaryHandler = upstreamHandler));
+                configure?.Invoke(builder);
             },
             cookieSignIn: true);
     }
@@ -596,6 +598,216 @@ public sealed class FederationTests
     [InlineData(null, null)]
     public void The_client_of_a_sign_in_comes_from_its_authorization_request(string? returnUrl, string? clientId) =>
         ClientProviders.ClientIdOf(returnUrl).ShouldBe(clientId);
+
+    // Silent step-up: prompt=none for an authentication context the sign-in lacks. The BFF client takes the provider's acrs;
+    // `reported` plays Entra's answer (the upstream test server doesn't report contexts itself).
+    private static Dictionary<string, string?> ContextClients() => new()
+    {
+        ["JeffOps:TokenServer:Federation:OpenRegistration"] = "true",
+        ["JeffOps:TokenServer:Clients:0:UpstreamClaims:0"] = "acrs",
+    };
+
+    private static Action<Microsoft.AspNetCore.Builder.WebApplicationBuilder> ProviderReports(System.Runtime.CompilerServices.StrongBox<string?> reported) =>
+        builder => builder.Services.AddOpenIddict().AddClient().AddEventHandler<OpenIddict.Client.OpenIddictClientEvents.ProcessAuthenticationContext>(handler => handler
+            .UseInlineHandler(context =>
+            {
+                if (reported.Value is { } acrs && context.MergedPrincipal?.Identity is ClaimsIdentity identity)
+                {
+                    identity.AddClaim(new Claim("acrs", acrs));
+                }
+
+                return default;
+            })
+            .SetOrder(OpenIddict.Client.OpenIddictClientHandlers.PopulateMergedPrincipal.Descriptor.Order + 1)
+            .SetType(OpenIddict.Client.OpenIddictClientHandlerType.Custom));
+
+    /// <summary>
+    /// Follows a silent sign-in from the token server's redirect to the provider and back to its callback. The provider is
+    /// not shown to the user: it answers straight away, with a code when <paramref name="signedInAs"/> is signed in there,
+    /// or with an error.
+    /// </summary>
+    private static async Task<HttpResponseMessage> SilentlyThroughUpstreamAsync(TokenServerHost downstream, TokenServerHost upstream, Browser browser, Uri silent, Guid? signedInAs)
+    {
+        new Uri(new Uri("https://localhost/"), silent).AbsolutePath.ShouldBe("/signin/upstream");
+        var challenge = await browser.GetAsync(downstream, silent.OriginalString);
+        challenge.StatusCode.ShouldBe(HttpStatusCode.Redirect, await challenge.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        challenge.Headers.Location!.Host.ShouldBe("upstream.test");
+
+        using var authorize = new HttpRequestMessage(HttpMethod.Get, challenge.Headers.Location.PathAndQuery);
+        if (signedInAs is { } account)
+        {
+            authorize.Headers.Add(HeaderSignIn.Header, $"{account}|pwd,mfa|{upstream.Time.GetUtcNow().AddMinutes(-30).ToUnixTimeSeconds()}");
+        }
+
+        var answer = await upstream.Client.SendAsync(authorize, TestContext.Current.CancellationToken);
+        answer.StatusCode.ShouldBe(HttpStatusCode.Redirect);
+        answer.Headers.Location!.ToString().ShouldStartWith("https://localhost/signin/callback/upstream", customMessage: "the provider was asked with prompt=none: it answers without a page");
+        return await browser.GetAsync(downstream, answer.Headers.Location.PathAndQuery);
+    }
+
+    [Fact]
+    public async Task Prompt_none_asks_the_provider_silently_for_a_missing_authentication_context()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        var reported = new System.Runtime.CompilerServices.StrongBox<string?>();
+        await using var downstream = await StartDownstreamAsync(upstream, ContextClients(), configure: ProviderReports(reported));
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        using var browser = new Browser(downstream);
+        await SignInThroughUpstreamAsync(downstream, upstream, browser, upstreamAccount.Id);
+        Advance(TimeSpan.FromMinutes(10), upstream, downstream);
+
+        // The client asks for c1 and must not show anything: the token server asks the sign-in's provider the same way.
+        reported.Value = "c1";
+        var (authorize, verifier) = AuthorizePath("openid api");
+        var start = await browser.GetAsync(downstream, authorize + "&acr_values=c1&prompt=none");
+        start.StatusCode.ShouldBe(HttpStatusCode.Redirect);
+        var callback = await SilentlyThroughUpstreamAsync(downstream, upstream, browser, start.Headers.Location!, upstreamAccount.Id);
+
+        // Back at the authorize endpoint, the provider's answer has c1: the client gets its code, and the context.
+        callback.Headers.Location!.OriginalString.ShouldStartWith("/connect/authorize?");
+        var code = await browser.GetAsync(downstream, callback.Headers.Location.OriginalString);
+        code.Headers.Location!.OriginalString.ShouldStartWith(TokenServerHost.BffRedirect + "?code=");
+        TokenServerHost.QueryValue(code.Headers.Location, "state").ShouldBe("xyz");
+        (await RedeemAsync(downstream, code.Headers.Location, verifier)).Claims("acrs").ShouldBe(["c1"]);
+
+        // Nobody signed in just now: the sign-in is as old as it was, so a fresh one is still asked for interactively.
+        var (fresh, _) = AuthorizePath("openid api");
+        var stale = await browser.GetAsync(downstream, fresh + "&acr_values=c1&max_age=300&prompt=none");
+        stale.Headers.Location!.ToString().ShouldStartWith(TokenServerHost.BffRedirect + "?error=login_required");
+    }
+
+    [Fact]
+    public async Task A_silent_attempt_the_provider_can_t_answer_returns_interaction_required_to_the_client()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream, ContextClients());
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        using var browser = new Browser(downstream);
+        await SignInThroughUpstreamAsync(downstream, upstream, browser, upstreamAccount.Id);
+
+        // The provider would have to ask the user (here: no session there), so it answers with an error …
+        var (authorize, _) = AuthorizePath("openid api");
+        var start = await browser.GetAsync(downstream, authorize + "&acr_values=c1&prompt=none");
+        var callback = await SilentlyThroughUpstreamAsync(downstream, upstream, browser, start.Headers.Location!, signedInAs: null);
+
+        // … which goes back to the client, not to a login page: the client decides to show a sign-in.
+        callback.StatusCode.ShouldBe(HttpStatusCode.Redirect, await callback.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        callback.Headers.Location!.OriginalString.ShouldStartWith("/connect/authorize?");
+        var answer = await browser.GetAsync(downstream, callback.Headers.Location.OriginalString);
+        answer.Headers.Location!.ToString().ShouldStartWith(TokenServerHost.BffRedirect + "?error=interaction_required");
+        TokenServerHost.QueryValue(answer.Headers.Location, "state").ShouldBe("xyz");
+
+        // The sign-in the browser had still stands, as it was.
+        var (location, _) = await AuthorizeWithBrowserAsync(downstream, browser);
+        location.ToString().ShouldStartWith(TokenServerHost.BffRedirect + "?code=");
+    }
+
+    [Fact]
+    public async Task A_silent_answer_for_someone_else_changes_nothing()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        var reported = new System.Runtime.CompilerServices.StrongBox<string?>();
+        await using var downstream = await StartDownstreamAsync(upstream, ContextClients(), configure: ProviderReports(reported));
+        var lin = await upstream.CreateAccountAsync("lin@upstream.example");
+        var mallory = await upstream.CreateAccountAsync("mallory@upstream.example");
+        using var browser = new Browser(downstream);
+        await SignInThroughUpstreamAsync(downstream, upstream, browser, lin.Id);
+        reported.Value = "c1";
+
+        // The provider's session is someone else's: their answer doesn't sign anyone in here, nor create an account.
+        var (authorize, _) = AuthorizePath("openid api");
+        var start = await browser.GetAsync(downstream, authorize + "&acr_values=c1&prompt=none");
+        var callback = await SilentlyThroughUpstreamAsync(downstream, upstream, browser, start.Headers.Location!, mallory.Id);
+        var answer = await browser.GetAsync(downstream, callback.Headers.Location!.OriginalString);
+        answer.Headers.Location!.ToString().ShouldStartWith(TokenServerHost.BffRedirect + "?error=interaction_required");
+        (await downstream.FindAccountAsync("mallory@upstream.example")).ShouldBeNull();
+
+        var (location, verifier) = await AuthorizeWithBrowserAsync(downstream, browser);
+        var tokens = await downstream.TokenAsync(new()
+        {
+            ["grant_type"] = "authorization_code",
+            ["code"] = TokenServerHost.QueryValue(location, "code")!,
+            ["redirect_uri"] = TokenServerHost.BffRedirect,
+            ["code_verifier"] = verifier,
+            ["client_id"] = TokenServerHost.BffClient,
+            ["client_secret"] = TokenServerHost.BffSecret,
+        });
+        tokens.Access.Subject.ShouldBe((await downstream.FindAccountAsync("lin@upstream.example")).ShouldNotBeNull().Id.ToString());
+    }
+
+    [Theory]
+    [InlineData("&max_age=0")]
+    [InlineData("&max_age=60")]
+    public async Task Prompt_none_never_stands_in_for_a_fresh_sign_in(string freshness)
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream, ContextClients());
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        using var browser = new Browser(downstream);
+        await SignInThroughUpstreamAsync(downstream, upstream, browser, upstreamAccount.Id);
+        Advance(TimeSpan.FromMinutes(5), upstream, downstream);
+
+        var (authorize, _) = AuthorizePath("openid api");
+        var silent = await browser.GetAsync(downstream, authorize + "&acr_values=c1&prompt=none" + freshness);
+
+        silent.Headers.Location!.ToString().ShouldStartWith(TokenServerHost.BffRedirect + "?error=login_required");
+    }
+
+    [Fact]
+    public async Task A_silent_request_for_an_unknown_redirect_uri_goes_nowhere()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream, ContextClients());
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        using var browser = new Browser(downstream);
+        await SignInThroughUpstreamAsync(downstream, upstream, browser, upstreamAccount.Id);
+
+        var (authorize, _) = AuthorizePath("openid api");
+        var evil = authorize.Replace(Uri.EscapeDataString(TokenServerHost.BffRedirect), Uri.EscapeDataString("https://evil.example/callback"), StringComparison.Ordinal);
+        var response = await browser.GetAsync(downstream, evil + "&acr_values=c1&prompt=none");
+
+        response.StatusCode.ShouldNotBe(HttpStatusCode.Redirect);
+        response.Headers.Location.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task The_silent_marker_alone_asks_the_provider_for_nothing_and_grants_nothing()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream, ContextClients());
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        using var browser = new Browser(downstream);
+        await SignInThroughUpstreamAsync(downstream, upstream, browser, upstreamAccount.Id);
+
+        // Put in the URL by hand: with prompt=none it only ends the attempt (no round trip); without it, it's dropped.
+        var (authorize, _) = AuthorizePath("openid api");
+        var marked = await browser.GetAsync(downstream, authorize + "&acr_values=c1&prompt=none&" + SilentSignIn.Parameter + "=1");
+        marked.Headers.Location!.ToString().ShouldStartWith(TokenServerHost.BffRedirect + "?error=interaction_required");
+
+        var interactive = await browser.GetAsync(downstream, authorize + "&acr_values=c1&" + SilentSignIn.Parameter + "=1");
+        var returnUrl = TokenServerHost.QueryValue(new Uri(new Uri("https://localhost/"), interactive.Headers.Location!), "returnUrl").ShouldNotBeNull();
+        returnUrl.ShouldNotContain(SilentSignIn.Parameter);
+
+        // A silent sign-in at the callback with no sign-in to add to signs nobody in.
+        using var stranger = new Browser(downstream);
+        var silentReturn = authorize + "&acr_values=c1&prompt=none&" + SilentSignIn.Parameter + "=1";
+        var callback = await SilentlyThroughUpstreamAsync(downstream, upstream, stranger, new Uri($"/signin/upstream?returnUrl={Uri.EscapeDataString(silentReturn)}", UriKind.Relative), upstreamAccount.Id);
+        callback.Headers.Location!.OriginalString.ShouldStartWith("/connect/authorize?");
+        var refused = await stranger.GetAsync(downstream, callback.Headers.Location.OriginalString);
+        refused.Headers.Location!.ToString().ShouldStartWith(TokenServerHost.BffRedirect + "?error=login_required");
+    }
+
+    [Fact]
+    public async Task A_provider_error_without_this_browser_s_state_goes_back_to_no_client()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream, ContextClients());
+        using var browser = new Browser(downstream);
+
+        var forged = await browser.GetAsync(downstream, "signin/callback/upstream?error=login_required&state=forged");
+
+        (forged.Headers.Location?.OriginalString ?? string.Empty).ShouldNotContain("connect/authorize");
+    }
 
     private static async Task<(Uri Location, string Verifier)> AuthorizeWithBrowserAsync(TokenServerHost server, Browser browser)
     {

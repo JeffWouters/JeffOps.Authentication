@@ -5,6 +5,18 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 
 ## [Unreleased]
 
+### Added
+
+- **Silent step-up** (`prompt=none` with `acr_values`): a sign-in that lacks only the requested authentication contexts
+  is asked of its own provider with `prompt=none` instead of answering `login_required`; the client gets a code with the
+  provider's `acrs`, or `interaction_required`. Only for the same login at the same provider, and the sign-in's time is
+  kept, so fresh sign-ins (`prompt=login`, `max_age`) stay interactive.
+
+### Changed
+
+- A provider's error answer at the federation callback now goes back to the login page (`error=provider_error`) instead
+  of an error page (OpenIddict client error passthrough).
+
 ## [0.2.0-alpha] - 2026-10-20
 
 What a product needs to move its web sign-in onto a shared token server without losing what its Entra sign-in gave it.

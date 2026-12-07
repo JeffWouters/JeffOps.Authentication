@@ -122,7 +122,9 @@ public static class OidcFederationExtensions
         client.AddEphemeralEncryptionKey().AddEphemeralSigningKey();
         client.UseDataProtection();
         client.UseSystemNetHttp();
-        client.UseAspNetCore().EnableRedirectionEndpointPassthrough();
+        // A provider's error answer reaches the callback too, which takes the user back to the login page, or a silent sign-in's
+        // client (its state's return URL) back to its own redirect URI (SilentSignIn), rather than ending on an error page.
+        client.UseAspNetCore().EnableRedirectionEndpointPassthrough().EnableErrorPassthrough();
 
         builder.Services.AddOptions<OpenIddictClientOptions>()
             .PostConfigure(options =>

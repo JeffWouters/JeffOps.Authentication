@@ -102,6 +102,12 @@ internal static partial class FederationEndpoints
             properties.Parameters[Parameters.Prompt] = PromptValues.Login;
             properties.Parameters[Parameters.MaxAge] = FreshSignIn.MaxAge(after, now);
         }
+        else if (SilentSignIn.RequestedIn(LocalOrRoot(returnUrl)))
+        {
+            // Asked without the user (SilentSignIn): so is the provider. Where it would have to show the user something it
+            // answers with an error instead, which the callback hands back to the client.
+            properties.Parameters[Parameters.Prompt] = PromptValues.None;
+        }
 
         // The client asked for authentication contexts (acr_values): so does this server, of the provider. Entra takes them as
         // the claims parameter (acrs); other providers as acr_values.
@@ -142,43 +148,68 @@ internal static partial class FederationEndpoints
         var result = await context.AuthenticateAsync(OpenIddictClientAspNetCoreDefaults.AuthenticationScheme).ConfigureAwait(false);
         var returnUrl = LocalOrRoot(result.Properties?.RedirectUri);
 
+        // A silent sign-in (SilentSignIn) shows no page: whatever goes wrong, the return URL (the client's authorization
+        // request, local) answers the client with an error instead of the login page.
+        var silent = SilentSignIn.RequestedIn(returnUrl);
+        IResult Failed(string error) => silent ? Results.Redirect(returnUrl) : BackToLogin(returnUrl, error);
+
         if (result.Principal is not { } principal || principal.GetClaim(Claims.Private.ProviderName) is not { } provider)
         {
-            return BackToLogin(returnUrl, "provider_error");
+            return Failed("provider_error");
         }
 
         var mapper = mappers.FirstOrDefault(candidate => candidate.Providers.Any(known => string.Equals(known.Name, provider, StringComparison.Ordinal)));
         if (mapper is null)
         {
-            return BackToLogin(returnUrl, "provider_unknown");
+            return Failed("provider_unknown");
         }
 
         // A fresh sign-in was asked for: the provider's own single sign-on session, from before, doesn't count.
         if (!FreshSignIn.ProviderAuthenticatedInTime(FreshSignIn.AuthTime(principal.GetClaim(Claims.AuthenticationTime)), FreshSignIn.RequiredAfter(returnUrl, time.GetUtcNow())))
         {
-            return BackToLogin(returnUrl, FreshSignIn.ReauthenticationRequired);
+            return Failed(FreshSignIn.ReauthenticationRequired);
         }
 
         var identity = mapper.Map(provider, principal);
         if (identity.IsFailure)
         {
-            return BackToLogin(returnUrl, identity.Error.Code);
-        }
-
-        var signedIn = await completeSignIn.HandleAsync(new CompleteExternalSignInCommand(identity.Value), context.RequestAborted).ConfigureAwait(false);
-        if (signedIn.IsFailure)
-        {
-            return BackToLogin(returnUrl, signedIn.Error.Code);
+            return Failed(identity.Error.Code);
         }
 
         var signInScheme = options.Value.SignInScheme;
+
+        // A silent sign-in only adds to the browser's sign-in: same provider, same login there, and as old as it was (nobody
+        // signed in just now, so prompt=login and max_age still ask). Anything else, such as someone else's session at the
+        // provider, changes nothing here: no account is created and no one is signed in.
+        DateTimeOffset? silentlySignedInAt = null;
+        Guid? silentAccount = null;
+        if (silent)
+        {
+            var current = await context.AuthenticateAsync(signInScheme).ConfigureAwait(false);
+            if (!current.Succeeded
+                || !string.Equals(SignInPrincipal.ProviderOf(current.Principal), provider, StringComparison.Ordinal)
+                || !UpstreamIdentity.IsLogin(current.Principal, identity.Value.Login)
+                || SignInPrincipal.SignedInAt(current.Principal, names) is not { } before
+                || !Guid.TryParse(current.Principal!.FindFirst(names.Subject)?.Value, out var account))
+            {
+                return Failed("silent_sign_in_refused");
+            }
+
+            (silentlySignedInAt, silentAccount) = (before, account);
+        }
+
+        var signedIn = await completeSignIn.HandleAsync(new CompleteExternalSignInCommand(identity.Value), context.RequestAborted).ConfigureAwait(false);
+        if (signedIn.IsFailure || (silentAccount is { } expected && signedIn.Value.AccountId != expected))
+        {
+            return Failed(signedIn.IsFailure ? signedIn.Error.Code : "silent_sign_in_refused");
+        }
 
         // Keep what the client being signed in to may receive of the provider's answer (its UpstreamClaims).
         // The contexts the provider reported are kept too: the authorize endpoint checks them against acr_values.
         var upstream = UpstreamIdentity.Capture(provider, identity.Value.Login, principal,
             (ClientProviders.ForReturnUrl(options.Value, returnUrl)?.UpstreamClaims ?? []).Concat(AuthenticationContexts.ProviderClaims));
         var now = time.GetUtcNow();
-        var signIn = SignInPrincipal.Create(signedIn.Value.AccountId, signedIn.Value.Strength, now, names, signInScheme, provider, upstream);
+        var signIn = SignInPrincipal.Create(signedIn.Value.AccountId, signedIn.Value.Strength, silentlySignedInAt ?? now, names, signInScheme, provider, upstream);
 
         // A provider whose sessions are checked again: keep its refresh token with the session. Without one the session couldn't
         // be checked, so the sign-in doesn't count (grant this server offline_access at the provider).
@@ -187,7 +218,7 @@ internal static partial class FederationEndpoints
             if (result.Properties?.GetTokenValue(OpenIddictClientAspNetCoreConstants.Tokens.RefreshToken) is not { Length: > 0 } refreshToken)
             {
                 LogNoRefreshToken(loggers.CreateLogger(typeof(FederationEndpoints).FullName!), provider);
-                return BackToLogin(returnUrl, "provider_error");
+                return Failed("provider_error");
             }
 
             await providerSessions.KeepAsync(

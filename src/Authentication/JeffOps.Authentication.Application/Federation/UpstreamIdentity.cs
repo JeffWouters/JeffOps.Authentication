@@ -74,6 +74,16 @@ public static class UpstreamIdentity
         }
     }
 
+    /// <summary>Whether a sign-in (the sign-in cookie's principal) came from <paramref name="login"/> at its provider.</summary>
+    public static bool IsLogin(ClaimsPrincipal? signIn, ExternalLoginKey login)
+    {
+        ArgumentNullException.ThrowIfNull(login);
+        return signIn?.FindFirst(SignInPrefix + IssuerClaim)?.Value is { Length: > 0 } issuer
+            && signIn.FindFirst(SignInPrefix + SubjectClaim)?.Value is { Length: > 0 } subject
+            && string.Equals(issuer, login.Issuer, StringComparison.Ordinal)
+            && string.Equals(subject, login.Subject, StringComparison.Ordinal);
+    }
+
     /// <summary>The upstream claims <paramref name="client"/> gets from a sign-in (the sign-in cookie's principal).</summary>
     public static IReadOnlyList<Claim> FromSignIn(ClaimsPrincipal? signIn, ClientDefinition? client, ClaimNames names)
     {
