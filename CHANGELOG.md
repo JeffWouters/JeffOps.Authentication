@@ -15,7 +15,10 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 
 ### Changed
 
-- OpenID Connect providers are asked to answer in the query (`response_mode=query` pinned on every registration).
+- OpenID Connect provider registrations keep their own response mode: nothing is pinned (with none set, OpenIddict asks
+  for the code flow's default, the query, as before). A provider that answers in the fragment (`response_mode=fragment`)
+  reaches the federation callback through a small page that posts the answer back from the same origin, so a silent
+  step-up still sees the browser's sign-in.
 
 - A provider's error answer at the federation callback now goes back to the login page (`error=provider_error`) instead
   of an error page (OpenIddict client error passthrough).
