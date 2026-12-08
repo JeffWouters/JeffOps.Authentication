@@ -147,6 +147,14 @@ internal static partial class FederationEndpoints
         ILoggerFactory loggers,
         TimeProvider time)
     {
+        // A provider that answers in the fragment (response_mode=fragment) leaves nothing in the request: the browser keeps the
+        // fragment to itself. A page reads it and posts it back here, same-site, so the SameSite=Lax sign-in cookie comes along
+        // (a silent sign-in compares the provider's answer with that sign-in).
+        if (HttpMethods.IsGet(context.Request.Method) && !context.Request.QueryString.HasValue)
+        {
+            return FragmentAnswer.Page(context);
+        }
+
         var result = await context.AuthenticateAsync(OpenIddictClientAspNetCoreDefaults.AuthenticationScheme).ConfigureAwait(false);
         var returnUrl = LocalOrRoot(result.Properties?.RedirectUri);
 

@@ -129,14 +129,8 @@ public static class OidcFederationExtensions
         builder.Services.AddOptions<OpenIddictClientOptions>()
             .PostConfigure(options =>
             {
-                // Providers answer in the query (a top-level GET): the SameSite=Lax sign-in cookie comes along to the callback, which a
-                // cross-site form_post wouldn't carry (a silent sign-in compares the provider's answer with that sign-in).
-                foreach (var registration in options.Registrations)
-                {
-                    registration.ResponseModes.Clear();
-                    registration.ResponseModes.Add(ResponseModes.Query);
-                }
-
+                // Response modes stay the registrations' own: nothing is pinned. An answer in the fragment reaches the callback
+                // through its page (FragmentAnswer), same-site, so the sign-in cookie comes along.
                 foreach (var registration in options.Registrations.Where(registration => registration.RedirectUri is not null))
                 {
                     if (!options.RedirectionEndpointUris.Contains(registration.RedirectUri!))

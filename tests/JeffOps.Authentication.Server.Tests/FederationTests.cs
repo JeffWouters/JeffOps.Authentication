@@ -88,7 +88,78 @@ public sealed class FederationTests
         upstreamResponse.Headers.Location!.ToString().ShouldStartWith("https://localhost/signin/callback/upstream");
 
         // 3. The downstream callback redeems the code, links the account and signs the user in.
-        return await browser.GetAsync(downstream, upstreamResponse.Headers.Location.PathAndQuery);
+        return await BackFromProviderAsync(downstream, browser, upstreamResponse.Headers.Location);
+    }
+
+    /// <summary>
+    /// Plays the browser coming back from the provider to <paramref name="answer"/>. A browser never sends the fragment: the
+    /// callback gets the path and query only. When the provider answered in the fragment, the callback's page must bring it
+    /// back: the test checks the page may run its one script (CSP hash) and does what the script does, posting the
+    /// fragment's parameters to the callback.
+    /// </summary>
+    private static async Task<HttpResponseMessage> BackFromProviderAsync(TokenServerHost downstream, Browser browser, Uri answer)
+    {
+        var arrived = await browser.GetAsync(downstream, answer.PathAndQuery);
+        if (answer.Fragment is not { Length: > 1 } fragment)
+        {
+            return arrived;
+        }
+
+        answer.Query.ShouldBeEmpty("a fragment answer carries nothing in the query");
+        arrived.StatusCode.ShouldBe(HttpStatusCode.OK, "the callback must read a fragment answer, which it can't see");
+        var page = await arrived.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        var script = System.Text.RegularExpressions.Regex.Match(page, "<script>(.*?)</script>", System.Text.RegularExpressions.RegexOptions.Singleline);
+        script.Success.ShouldBeTrue(page);
+        script.Groups[1].Value.ShouldContain("location.hash");
+        var hash = Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(script.Groups[1].Value)));
+        var policy = arrived.Content.Headers.TryGetValues("Content-Security-Policy", out var onContent) ? string.Join(';', onContent)
+            : string.Join(';', arrived.Headers.GetValues("Content-Security-Policy"));
+        policy.ShouldContain($"script-src 'sha256-{hash}'");
+        policy.ShouldContain("form-action 'self'");
+        arrived.Headers.CacheControl!.NoStore.ShouldBeTrue();
+
+        using var post = new HttpRequestMessage(HttpMethod.Post, new Uri(answer.AbsolutePath.TrimStart('/'), UriKind.Relative))
+        {
+            Content = new FormUrlEncodedContent(fragment[1..].Split('&').Select(pair => pair.Split('=', 2))
+                .Select(pair => KeyValuePair.Create(Uri.UnescapeDataString(pair[0].Replace('+', ' ')), Uri.UnescapeDataString((pair.Length > 1 ? pair[1] : string.Empty).Replace('+', ' '))))),
+        };
+        return await browser.SendAsync(post);
+    }
+
+    /// <summary>
+    /// The consumer has its providers answer in the fragment: its registrations list response_mode=fragment, and since
+    /// OpenIddict's ASP.NET Core client never picks fragment by itself, its challenge asks for the mode its registration lists.
+    /// The library leaves all of that alone.
+    /// </summary>
+    private static void InFragmentMode(Microsoft.AspNetCore.Builder.WebApplicationBuilder builder)
+    {
+        const string fragment = OpenIddict.Abstractions.OpenIddictConstants.ResponseModes.Fragment;
+        builder.Services.Configure<OpenIddict.Client.OpenIddictClientOptions>(options =>
+        {
+            if (!options.ResponseModes.Contains(fragment))
+            {
+                options.ResponseModes.Add(fragment);
+            }
+
+            foreach (var registration in options.Registrations)
+            {
+                registration.DisablePushedAuthorizationRequests = true;
+                registration.ResponseModes.Add(fragment);
+            }
+        });
+
+        builder.Services.AddOpenIddict().AddClient().AddEventHandler<OpenIddict.Client.OpenIddictClientEvents.ProcessChallengeContext>(handler => handler
+            .UseInlineHandler(context =>
+            {
+                if (string.IsNullOrEmpty(context.ResponseMode) && context.Registration.ResponseModes.SequenceEqual([fragment]))
+                {
+                    context.ResponseMode = fragment;
+                }
+
+                return default;
+            })
+            .SetOrder(OpenIddict.Client.OpenIddictClientHandlers.AttachResponseMode.Descriptor.Order - 1_000)
+            .SetType(OpenIddict.Client.OpenIddictClientHandlerType.Custom));
     }
 
     [Fact]
@@ -652,11 +723,12 @@ public sealed class FederationTests
 
     /// <summary>
     /// Follows a silent sign-in from the token server's redirect to the provider and back to its callback. The provider must be
-    /// asked with prompt=none (and the query response mode): it answers straight away, with a code when
-    /// <paramref name="signedInAs"/> is signed in there, or with an error.
+    /// asked with prompt=none, in the registration's own response mode (<paramref name="responseMode"/>; null: none sent, the code
+    /// flow's default, the query): it answers straight away, with a code when <paramref name="signedInAs"/> is signed in there, or
+    /// with an error.
     /// </summary>
     private static async Task<(HttpResponseMessage Callback, Uri AtProvider)> SilentlyThroughUpstreamAsync(
-        TokenServerHost downstream, TokenServerHost upstream, Browser browser, Uri silent, Guid? signedInAs, ContextProvider provider)
+        TokenServerHost downstream, TokenServerHost upstream, Browser browser, Uri silent, Guid? signedInAs, ContextProvider provider, string? responseMode = null)
     {
         new Uri(new Uri("https://localhost/"), silent).AbsolutePath.ShouldBe("/signin/upstream");
         var challenge = await browser.GetAsync(downstream, silent.OriginalString);
@@ -664,7 +736,7 @@ public sealed class FederationTests
         var atProvider = challenge.Headers.Location!;
         atProvider.Host.ShouldBe("upstream.test");
         TokenServerHost.QueryValue(atProvider, "prompt").ShouldBe("none");
-        (TokenServerHost.QueryValue(atProvider, "response_mode") ?? "query").ShouldBe("query");
+        TokenServerHost.QueryValue(atProvider, "response_mode").ShouldBe(responseMode);
         provider.Asked = TokenServerHost.QueryValue(atProvider, "acr_values");
 
         using var authorize = new HttpRequestMessage(HttpMethod.Get, atProvider.PathAndQuery);
@@ -675,15 +747,24 @@ public sealed class FederationTests
 
         var answer = await upstream.Client.SendAsync(authorize, TestContext.Current.CancellationToken);
         answer.StatusCode.ShouldBe(HttpStatusCode.Redirect);
-        answer.Headers.Location!.ToString().ShouldStartWith("https://localhost/signin/callback/upstream?", customMessage: "the provider answers without a page, in the query");
-        return (await browser.GetAsync(downstream, answer.Headers.Location.PathAndQuery), atProvider);
+        answer.Headers.Location!.ToString().ShouldStartWith(
+            "https://localhost/signin/callback/upstream" + (responseMode == "fragment" ? "#" : "?"), customMessage: "the provider answers without a page");
+        return (await BackFromProviderAsync(downstream, browser, answer.Headers.Location), atProvider);
     }
 
-    private static async Task<(TokenServerHost Upstream, TokenServerHost Downstream, Browser Browser, Guid Lin, ContextProvider Provider)> SignedInForContextsAsync()
+    private static async Task<(TokenServerHost Upstream, TokenServerHost Downstream, Browser Browser, Guid Lin, ContextProvider Provider)> SignedInForContextsAsync(
+        bool inFragmentMode = false)
     {
         var upstream = await StartUpstreamAsync();
         var provider = new ContextProvider();
-        var downstream = await StartDownstreamAsync(upstream, ContextClients(), configure: Reporting(provider));
+        var downstream = await StartDownstreamAsync(upstream, ContextClients(), configure: builder =>
+        {
+            Reporting(provider)(builder);
+            if (inFragmentMode)
+            {
+                InFragmentMode(builder);
+            }
+        });
         var lin = await upstream.CreateAccountAsync("lin@upstream.example");
         var browser = new Browser(downstream);
         await SignInThroughUpstreamAsync(downstream, upstream, browser, lin.Id);
@@ -858,17 +939,72 @@ public sealed class FederationTests
     }
 
     [Fact]
-    public async Task Providers_answer_in_the_query_so_the_sign_in_cookie_comes_along()
+    public async Task The_library_never_forces_a_response_mode_on_a_provider()
     {
-        var (upstream, downstream, browser, _, _) = await SignedInForContextsAsync();
+        // Owner decision (8 Dec 2026): providers keep the response mode they had; nothing pins response_mode=query.
+        await using var upstream = await StartUpstreamAsync();
+
+        // Left alone, a registration lists no response modes: OpenIddict negotiates, as before.
+        await using (var plain = await StartDownstreamAsync(upstream))
+        {
+            var options = plain.Services.GetRequiredService<IOptionsMonitor<OpenIddict.Client.OpenIddictClientOptions>>().CurrentValue;
+            options.Registrations.ShouldNotBeEmpty();
+            options.Registrations.ShouldAllBe(registration => registration.ResponseModes.Count == 0);
+        }
+
+        // A consumer's fragment mode stays fragment mode, and the provider is asked with it.
+        await using var downstream = await StartDownstreamAsync(upstream, configure: InFragmentMode);
+        var configured = downstream.Services.GetRequiredService<IOptionsMonitor<OpenIddict.Client.OpenIddictClientOptions>>().CurrentValue;
+        configured.Registrations.ShouldAllBe(registration => registration.ResponseModes.SequenceEqual(new[] { "fragment" }));
+
+        using var browser = new Browser(downstream);
+        var challenge = await browser.GetAsync(downstream, "signin/upstream?returnUrl=%2F");
+        challenge.StatusCode.ShouldBe(HttpStatusCode.Redirect);
+        TokenServerHost.QueryValue(challenge.Headers.Location!, "response_mode").ShouldBe("fragment");
+    }
+
+    [Fact]
+    public async Task A_silent_answer_in_the_fragment_still_completes()
+    {
+        // Signed in through a provider that answers in the fragment; the silent step-up's answer comes back the same way.
+        var (upstream, downstream, browser, lin, provider) = await SignedInForContextsAsync(inFragmentMode: true);
         await using var _u = upstream;
         await using var _d = downstream;
         using var _b = browser;
+        Advance(TimeSpan.FromHours(1), upstream, downstream);
 
-        var options = downstream.Services.GetRequiredService<IOptionsMonitor<OpenIddict.Client.OpenIddictClientOptions>>().CurrentValue;
-        options.Registrations.ShouldNotBeEmpty();
-        options.Registrations.ShouldAllBe(registration => registration.ResponseModes.Count == 1 && registration.ResponseModes.Contains("query"));
+        var (authorize, verifier) = AuthorizePath("openid api");
+        var start = await browser.GetAsync(downstream, authorize + "&acr_values=c1&prompt=none");
+        start.StatusCode.ShouldBe(HttpStatusCode.Redirect);
+        var (callback, _) = await SilentlyThroughUpstreamAsync(downstream, upstream, browser, start.Headers.Location!, lin, provider, responseMode: "fragment");
+
+        // The callback read the fragment, matched it with the browser's sign-in, and the client gets its code with c1.
+        callback.StatusCode.ShouldBe(HttpStatusCode.Redirect, await callback.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        callback.Headers.Location!.OriginalString.ShouldStartWith("/connect/authorize?");
+        var code = await browser.GetAsync(downstream, callback.Headers.Location.OriginalString);
+        code.Headers.Location!.OriginalString.ShouldStartWith(TokenServerHost.BffRedirect + "?code=");
+        (await RedeemAsync(downstream, code.Headers.Location, verifier)).Claims("acrs").ShouldBe(["c1"]);
     }
+
+    [Fact]
+    public async Task The_fragment_page_answers_only_a_bare_callback()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream, ContextClients());
+        using var browser = new Browser(downstream);
+
+        // With anything in the query the callback handles it as before: a forged answer goes nowhere near a client.
+        var forged = await browser.GetAsync(downstream, "signin/callback/upstream?error=login_required&state=forged");
+        forged.StatusCode.ShouldBe(HttpStatusCode.Redirect);
+
+        // A bare callback whose fragment holds nothing it can use ends on the login page, as a provider error.
+        var bare = await BackFromProviderAsync(downstream, browser, new Uri("https://localhost/signin/callback/upstream#state=forged&code=x"));
+        bare.StatusCode.ShouldBe(HttpStatusCode.Redirect);
+        bare.Headers.Location!.OriginalString.ShouldStartWith(FederationEndpointsLoginPath);
+        bare.Headers.Location.OriginalString.ShouldContain("error=provider_error");
+    }
+
+    private const string FederationEndpointsLoginPath = "/account/login?";
 
     [Fact]
     public async Task A_silent_request_for_an_unknown_redirect_uri_goes_nowhere()
