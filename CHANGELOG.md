@@ -5,6 +5,10 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 
 ## [Unreleased]
 
+### Security
+
+- `Microsoft.Bcl.Cryptography` pinned to 10.0.16: 10.0.2, pulled in by the token libraries, has a high severity advisory.
+
 ### Added
 
 - **Silent step-up** (`prompt=none` with `acr_values`): a sign-in that lacks only the requested authentication contexts
