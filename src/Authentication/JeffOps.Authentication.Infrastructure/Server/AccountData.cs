@@ -2,9 +2,7 @@ using System.Security.Cryptography;
 using JeffOps.Authentication.Application;
 using JeffOps.Authentication.Application.Abstractions;
 using JeffOps.Authentication.Application.Features.Accounts;
-using JeffOps.Authentication.Domain.Accounts;
 using JeffOps.Authentication.Infrastructure.Persistence;
-using JeffOps.Authentication.SharedKernel.Domain;
 using JeffOps.Authentication.SharedKernel.Handlers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -62,34 +60,16 @@ internal sealed class TokenServerAccountData(
 }
 
 /// <summary>
-/// An account deleted by the retention rules (inactive, or never received access) is a security event (AZ-3), one line per
-/// account with its opaque id and the rule: the account and its address are gone by then. Deletions a user or an operator asked
-/// for are audited, not written here.
-/// </summary>
-internal sealed class RetentionDeletionLog(ILoggerFactory loggers) : IDomainEventHandler<AccountDeleted>
-{
-    public Task HandleAsync(AccountDeleted domainEvent, CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(domainEvent);
-        if (domainEvent.Reason is AccountDeletionReasons.Inactive or AccountDeletionReasons.NoAccess)
-        {
-            SecurityEvents.AccountDeletedByRetention(SecurityEvents.Logger(loggers), domainEvent.AccountId, domainEvent.Reason);
-        }
-
-        return Task.CompletedTask;
-    }
-}
-
-/// <summary>
 /// Deletes unused accounts when the host turns it on (<see cref="TokenServerOptions.InactiveAccounts"/>): every
 /// <see cref="InactiveAccountOptions.CheckInterval"/>, after a random first delay, one pass of
 /// <see cref="DeleteInactiveAccountsCommand"/>. Every instance runs it; each account is claimed first, so one instance deletes
-/// or tells it, once. Logs counts; each deleted account is also one security event (<see cref="RetentionDeletionLog"/>).
+/// or tells it, once. Logs counts only, the deletions also as security events (AZ-3, <see cref="SecurityEvents.AccountsDeletedByRetention"/>); each deletion is audited by the account deletion handler (<c>account.deleted</c>).
 /// </summary>
 internal sealed partial class InactiveAccountMaintenance(
     IServiceScopeFactory scopes,
     IOptions<TokenServerOptions> options,
     TimeProvider time,
+    ILoggerFactory loggers,
     ILogger<InactiveAccountMaintenance> logger) : BackgroundService
 {
     private static readonly TimeSpan FirstDelay = TimeSpan.FromMinutes(5);
@@ -130,6 +110,16 @@ internal sealed partial class InactiveAccountMaintenance(
             if (result.IsSuccess && result.Value.Warned + result.Value.Deleted + result.Value.Kept + result.Value.DeletedWithoutAccess > 0)
             {
                 LogPass(logger, result.Value.Warned, result.Value.Deleted, result.Value.Kept, result.Value.DeletedWithoutAccess);
+            }
+
+            if (result.IsSuccess && result.Value.Deleted > 0)
+            {
+                SecurityEvents.AccountsDeletedByRetention(SecurityEvents.Logger(loggers), AccountDeletionReasons.Inactive, result.Value.Deleted);
+            }
+
+            if (result.IsSuccess && result.Value.DeletedWithoutAccess > 0)
+            {
+                SecurityEvents.AccountsDeletedByRetention(SecurityEvents.Logger(loggers), AccountDeletionReasons.NoAccess, result.Value.DeletedWithoutAccess);
             }
 
             // Counts only: which accounts failed is never logged (their ids would lead to their addresses).

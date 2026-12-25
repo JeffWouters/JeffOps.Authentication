@@ -289,7 +289,6 @@ public static class AuthenticationServiceCollectionExtensions
         services.AddHttpClient(ExternalTokenValidator.HttpClientName);
         services.TryAddSingleton<Application.Features.Grants.WorkloadIdentity.IExternalTokenValidator, ExternalTokenValidator>();
         services.AddDomainEventHandler<BackchannelLogoutNotifier>();
-        services.AddDomainEventHandler<RetentionDeletionLog>();
         services.TryAddScoped<IEndedSessions, DatabaseEndedSessions>();
         services.TryAddScoped<Application.Federation.IExternalSessions, DatabaseExternalSessions>();
         services.TryAddScoped<Application.Federation.IProviderSessionChecks, DatabaseProviderSessionChecks>();

@@ -55,6 +55,33 @@ public sealed class SecurityEventsTests
     }
 
     [Fact]
+    public void A_silent_refusal_is_information_and_any_other_failed_sign_in_a_warning()
+    {
+        var logger = new LevelLogger();
+
+        SecurityEvents.SignInFailed(logger, "-", "seqontrol-web", "entra-seqontrol", "silent_refused", silent: true);
+        SecurityEvents.SignInFailed(logger, "-", "seqontrol-web", "entra-seqontrol", "provider_error", silent: false);
+
+        logger.Levels.ShouldBe([LogLevel.Information, LogLevel.Warning]);
+    }
+
+    private sealed class LevelLogger : ILogger
+    {
+        public List<LogLevel> Levels { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            eventId.Id.ShouldBe(8861);
+            Levels.Add(logLevel);
+        }
+    }
+
+    [Fact]
     public void Security_event_lines_keep_their_names_and_fields()
     {
         var logs = new RecordingLogs();
@@ -65,14 +92,14 @@ public sealed class SecurityEventsTests
         SecurityEvents.Lockout(logger, account, "password");
         SecurityEvents.RefreshTokenReuse(logger, account, "seqontrol-web");
         SecurityEvents.ClientAuthenticationFailed(logger, "-", "Token");
-        SecurityEvents.AccountDeletedByRetention(logger, account, "inactive");
+        SecurityEvents.AccountsDeletedByRetention(logger, "inactive", 3);
 
         SecurityLines(logs).ShouldBe([
             $"sec:sign_in_failed account={account} client=seqontrol-web provider=entra-seqontrol reason=provider_error silent=False",
             $"sec:lockout account={account} step=password",
             $"sec:refresh_reuse account={account} client=seqontrol-web",
             "sec:client_auth_failed client=- endpoint=Token",
-            $"sec:account_deleted_retention account={account} rule=inactive",
+            "sec:account_deleted_retention rule=inactive count=3",
         ]);
     }
 }

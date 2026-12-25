@@ -149,16 +149,19 @@ public sealed class AccountDeletionTests
     }
 
     [Fact]
-    public async Task A_deletion_by_the_retention_rules_is_a_security_event_with_the_account_id_only()
+    public async Task A_retention_pass_is_a_security_event_with_a_count_and_no_account_ids()
     {
         var logs = new RecordingLogs();
         await using var server = await StartSweepingAsync(Rules(), notices: null, builder =>
             builder.Services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(logs));
         var unused = await server.CreateAccountAsync("unused@example.com");
         var other = await server.CreateAccountAsync("other@example.com");
+        var maintenance = ActivatorUtilities.CreateInstance<Infrastructure.Server.InactiveAccountMaintenance>(server.Services);
 
         server.Time.Advance(TimeSpan.FromDays(30));
-        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 2));
+        await maintenance.RunAsync(TestContext.Current.CancellationToken);
+        (await server.FindAccountAsync("unused@example.com")).ShouldBeNull();
+        (await server.FindAccountAsync("other@example.com")).ShouldBeNull();
 
         // Deleted on request: audited, but no retention event.
         var later = await server.CreateAccountAsync("later@example.com");
@@ -169,13 +172,9 @@ public sealed class AccountDeletionTests
         }
 
         var lines = logs.Entries.Where(entry => entry.Category == Application.SecurityEvents.Category).Select(entry => entry.Message).ToList();
-        lines.Order(StringComparer.Ordinal).ShouldBe(new[]
-        {
-            $"sec:account_deleted_retention account={unused.Id} rule={AccountDeletionReasons.NoAccess}",
-            $"sec:account_deleted_retention account={other.Id} rule={AccountDeletionReasons.NoAccess}",
-        }.Order(StringComparer.Ordinal));
+        lines.ShouldBe([$"sec:account_deleted_retention rule={AccountDeletionReasons.NoAccess} count=2"]);
+        lines.ShouldAllBe(line => !line.Contains(unused.Id.ToString(), StringComparison.Ordinal) && !line.Contains(other.Id.ToString(), StringComparison.Ordinal));
     }
-
     [Fact]
     public async Task An_account_a_module_gave_access_is_kept_and_counts_as_having_received_access()
     {

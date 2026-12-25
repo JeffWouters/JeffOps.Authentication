@@ -328,6 +328,7 @@ public static class LocalAccountEndpointRouteBuilderExtensions
 
         if (!assertion.Succeeded || !Guid.TryParse(assertion.User.Id, out var accountId))
         {
+            LogFailure(context, null, null, LocalOrRoot(request.ReturnUrl), "passkey", "invalid_passkey");
             return Problem(StatusCodes.Status401Unauthorized, LocalAccountErrors.InvalidCredentials, "The passkey sign-in didn't work.");
         }
 
@@ -344,6 +345,7 @@ public static class LocalAccountEndpointRouteBuilderExtensions
 
         if (result.IsFailure || result.Value.Status != LocalSignInStatus.SignedIn)
         {
+            LogFailure(context, result.IsSuccess ? result.Value : null, accountId, LocalOrRoot(request.ReturnUrl), "passkey", result.IsSuccess && result.Value.Status == LocalSignInStatus.AccountInactive ? "account_inactive" : "invalid_credentials");
             return Problem(StatusCodes.Status401Unauthorized, LocalAccountErrors.InvalidCredentials, "The passkey sign-in didn't work.");
         }
 

@@ -202,7 +202,7 @@ internal static partial class FederationEndpoints
         var silent = SilentSignIn.RequestedIn(returnUrl);
         string? signedInProvider = null;
         Guid? silentAccount = null;
-        IResult Failed(string error)
+        IResult Failed(string error, string? reason = null)
         {
             // A security event (AZ-3): the account only when a silent round knew it, the client only when it is configured.
             SecurityEvents.SignInFailed(
@@ -210,14 +210,15 @@ internal static partial class FederationEndpoints
                 silentAccount?.ToString() ?? "-",
                 ClientProviders.ForReturnUrl(options.Value, returnUrl)?.ClientId ?? SecurityEvents.UnknownClient,
                 signedInProvider ?? "-",
-                error,
+                reason ?? error,
                 silent);
             return silent ? Results.Redirect(returnUrl) : BackToLogin(returnUrl, error);
         }
 
         if (result.Principal is not { } principal || principal.GetClaim(Claims.Private.ProviderName) is not { } provider)
         {
-            return Failed("provider_error");
+            // No provider in the answer: no valid sign-in state (stale, replayed or forged), logged apart from failed sign-ins.
+            return Failed("provider_error", SecurityEvents.InvalidCallback);
         }
 
         signedInProvider = provider;

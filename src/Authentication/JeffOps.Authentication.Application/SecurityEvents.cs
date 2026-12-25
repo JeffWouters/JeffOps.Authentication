@@ -30,11 +30,21 @@ public static partial class SecurityEvents
         Federation.ClientProviders.Find(options, clientId)?.ClientId ?? UnknownClient;
 
     /// <summary>
-    /// A sign-in that did not complete: a wrong password or code, or a provider's answer refused (<paramref name="reason"/> is
-    /// the error code the login page gets). <paramref name="silent"/>: a <c>prompt=none</c> round, where a refusal is normal.
+    /// The reason of a federation callback that carried no valid sign-in state (no provider could be read from it): a stale,
+    /// replayed or forged callback rather than a person failing to sign in. Kept apart so it doesn't count as a failed sign-in.
     /// </summary>
-    [LoggerMessage(EventId = 8861, Level = LogLevel.Warning, Message = "sec:sign_in_failed account={AccountId} client={ClientId} provider={Provider} reason={Reason} silent={Silent}")]
-    public static partial void SignInFailed(ILogger logger, string accountId, string clientId, string provider, string reason, bool silent);
+    public const string InvalidCallback = "invalid_callback";
+
+    /// <summary>
+    /// A sign-in that did not complete: a wrong password or code, or a provider's answer refused (<paramref name="reason"/> is
+    /// the error code the login page gets, or <see cref="InvalidCallback"/>). <paramref name="silent"/>: a <c>prompt=none</c>
+    /// round, where a refusal is normal: written at Information, every other one at Warning.
+    /// </summary>
+    public static void SignInFailed(ILogger logger, string accountId, string clientId, string provider, string reason, bool silent) =>
+        SignInFailed(logger, silent ? LogLevel.Information : LogLevel.Warning, accountId, clientId, provider, reason, silent);
+
+    [LoggerMessage(EventId = 8861, Message = "sec:sign_in_failed account={AccountId} client={ClientId} provider={Provider} reason={Reason} silent={Silent}")]
+    private static partial void SignInFailed(ILogger logger, LogLevel level, string accountId, string clientId, string provider, string reason, bool silent);
 
     /// <summary>A sign-in step refused because the account is locked after too many failed attempts.</summary>
     [LoggerMessage(EventId = 8862, Level = LogLevel.Warning, Message = "sec:lockout account={AccountId} step={Step}")]
@@ -48,7 +58,10 @@ public static partial class SecurityEvents
     [LoggerMessage(EventId = 8864, Level = LogLevel.Warning, Message = "sec:client_auth_failed client={ClientId} endpoint={Endpoint}")]
     public static partial void ClientAuthenticationFailed(ILogger logger, string clientId, string endpoint);
 
-    /// <summary>An account deleted by the retention rules (<paramref name="rule"/>: <c>inactive</c> or <c>no_access</c>).</summary>
-    [LoggerMessage(EventId = 8865, Level = LogLevel.Information, Message = "sec:account_deleted_retention account={AccountId} rule={Rule}")]
-    public static partial void AccountDeletedByRetention(ILogger logger, Guid accountId, string rule);
+    /// <summary>
+    /// Accounts one retention pass deleted under <paramref name="rule"/> (<c>inactive</c> or <c>no_access</c>): a count, no
+    /// account ids. Each deletion is audited by itself (<c>account.deleted</c>, from the account deletion handler).
+    /// </summary>
+    [LoggerMessage(EventId = 8865, Level = LogLevel.Information, Message = "sec:account_deleted_retention rule={Rule} count={Count}")]
+    public static partial void AccountsDeletedByRetention(ILogger logger, string rule, int count);
 }
