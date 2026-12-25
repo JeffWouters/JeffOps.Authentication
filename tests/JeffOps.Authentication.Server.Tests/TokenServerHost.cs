@@ -78,8 +78,22 @@ internal sealed class TokenServerHost : IAsyncDisposable
         Action<WebApplication>? map = null,
         bool malformedForms = true,
         Action<WebApplication>? first = null,
-        bool refuseMultipart = true)
+        bool refuseMultipart = true,
+        ServerKeys keys = ServerKeys.Database)
     {
+        if (keys == ServerKeys.RemoteWithLocalSigning)
+        {
+            // As production with local signing on: a remote (Key Vault-like) key signs what others validate, the local key the rest.
+            overrides = new Dictionary<string, string?>(overrides ?? []) { ["JeffOps:TokenServer:LocalServerTokenSigning"] = "true" };
+            var inner = configure;
+            var remote = new RemoteKey();
+            configure = builder =>
+            {
+                builder.Services.AddSingleton<ITokenKeyProvider>(remote);
+                inner?.Invoke(builder);
+            };
+        }
+
         var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
         var tenants = new FakeTenantDirectory();
         // A database per test (TestDatabase): a SQLite file, or a SQL Server database migrated as in production. Every
@@ -410,4 +424,14 @@ internal sealed class FakeTenantDirectory : ITenantDirectory
         Unavailable
             ? throw new HttpRequestException("directory down")
             : Task.FromResult(Tenants.TryGetValue(tenantId, out var tenant) ? tenant : null);
+}
+
+/// <summary>Which keys a test server signs with.</summary>
+public enum ServerKeys
+{
+    /// <summary>The database store signs everything (no other provider).</summary>
+    Database,
+
+    /// <summary>A remote key (<see cref="RemoteKey"/>) signs access and ID tokens; local signing on for the rest.</summary>
+    RemoteWithLocalSigning,
 }

@@ -9,13 +9,16 @@ namespace JeffOps.Authentication.Server.Tests;
 /// AZ-3: security events are one line each, start with <c>sec:</c> and a fixed name (the host's alert rules match on it), and
 /// carry the opaque account id and a configured client id only.
 /// </summary>
-public sealed class SecurityEventsTests
+public class SecurityEventsTests
 {
     private static IReadOnlyList<string> SecurityLines(RecordingLogs logs) =>
         [.. logs.Entries.Where(entry => entry.Category == SecurityEvents.Category).Select(entry => entry.Message)];
 
-    private static Task<TokenServerHost> StartAsync(RecordingLogs logs) =>
-        TokenServerHost.StartAsync(configure: builder => builder.Services.AddSingleton<ILoggerProvider>(logs));
+    /// <summary>Which keys the servers of these tests sign with; the local-signing run overrides it (review M3).</summary>
+    protected virtual ServerKeys Keys => ServerKeys.Database;
+
+    private Task<TokenServerHost> StartAsync(RecordingLogs logs) =>
+        TokenServerHost.StartAsync(configure: builder => builder.Services.AddSingleton<ILoggerProvider>(logs), keys: Keys);
 
     [Fact]
     public async Task A_reused_refresh_token_is_a_security_event_naming_the_account_and_client()

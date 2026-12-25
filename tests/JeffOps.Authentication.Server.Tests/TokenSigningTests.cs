@@ -4,6 +4,8 @@ using System.Text;
 using System.Text.Json;
 using JeffOps.Authentication.Application.Abstractions;
 using JeffOps.Authentication.Infrastructure.Keys;
+using JeffOps.Authentication.Infrastructure.Persistence;
+using Microsoft.EntityFrameworkCore;
 using JeffOps.Authentication.Infrastructure.Server;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -276,6 +278,53 @@ public sealed class TokenSigningTests
     }
 
     [Fact]
+    public async Task The_local_key_rotates_with_the_encryption_key_and_a_token_of_a_retired_key_is_refused()
+    {
+        await using var server = await StartAsync(new RemoteKey(), new()
+        {
+            ["JeffOps:TokenServer:SigningKeys:EncryptionRotationInterval"] = "01:00:00",
+            ["JeffOps:TokenServer:SigningKeys:ActivationDelay"] = "00:05:00",
+            ["JeffOps:TokenServer:SigningKeys:CheckInterval"] = "00:01:00",
+        });
+        var store = server.Services.GetRequiredService<DatabaseKeyStore>();
+        var settings = server.Services.GetRequiredService<IOptions<SigningKeyOptions>>().Value;
+        var rotation = server.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>().OfType<KeyRotationService>().Single();
+        var account = await server.CreateAccountAsync();
+        var redeemed = await server.SignInAsync(account.Id, scope: Scope);
+        var kept = await server.SignInAsync(account.Id, scope: Scope);
+        var old = LocalKey(server).KeyId!;
+        Header(Inner(server, redeemed.RefreshToken!)).Kid.ShouldBe(old);
+
+        // A successor is created, then activated.
+        server.Time.Advance(settings.EncryptionRotationInterval + TimeSpan.FromMinutes(1));
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        server.Time.Advance(settings.ActivationDelay + TimeSpan.FromMinutes(1));
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        var current = LocalKey(server).KeyId!;
+        current.ShouldNotBe(old);
+        current.ShouldEndWith(".server");
+
+        // The old key's token still redeems; what it gets back is signed with the new key.
+        var refreshed = await server.RefreshAsync(redeemed.RefreshToken!);
+        refreshed.Status.ShouldBe(HttpStatusCode.OK, refreshed.Body.ToString());
+        Header(Inner(server, refreshed.RefreshToken!)).Kid.ShouldBe(current);
+
+        // Once the old key retires, its tokens are refused; the new key's still redeem.
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
+            var id = Guid.ParseExact(old[..^".server".Length], "N");
+            await db.StoredKeys.Where(key => key.Id == id).ExecuteUpdateAsync(
+                setters => setters.SetProperty(key => key.RetiredAt, server.Time.GetUtcNow().AddMinutes(-1)), TestContext.Current.CancellationToken);
+        }
+
+        store.Reload();
+        store.GetServerTokenSigningKeys().ShouldNotContain(key => key.KeyId == old);
+        (await server.RefreshAsync(kept.RefreshToken!)).Error.ShouldBe("invalid_grant");
+        (await server.RefreshAsync(refreshed.RefreshToken!)).Status.ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Fact]
     public void The_local_key_depends_only_on_the_private_key_not_on_how_it_was_encoded_or_imported()
     {
         using var original = RSA.Create(2048);
@@ -427,75 +476,4 @@ public sealed class TokenSigningTests
             ValidateLifetime = false,
             IssuerSigningKey = new RsaSecurityKey(publicKey) { KeyId = RemoteKey.KeyId },
         })).IsValid;
-
-    /// <summary>A signing key provider whose key signs "remotely": counted, awaited or (refused path) blocking.</summary>
-    private sealed class RemoteKey : ITokenKeyProvider
-    {
-        public const string KeyId = "remote-v1";
-
-        private readonly CountingRsa _rsa;
-
-        public RemoteKey()
-        {
-            PrivateKey = RSA.Create(2048);
-            PublicKey = RSA.Create();
-            PublicKey.ImportParameters(PrivateKey.ExportParameters(false));
-            _rsa = new CountingRsa(PrivateKey);
-        }
-
-        public event EventHandler? KeysChanged { add { } remove { } }
-
-        public RSA PrivateKey { get; }
-
-        public RSA PublicKey { get; }
-
-        public int AsyncSigns => _rsa.AsyncSigns;
-
-        public int SyncSigns => _rsa.SyncSigns;
-
-        public IReadOnlyList<SigningKey> GetSigningKeys() => [new SigningKey(KeyId, _rsa, DateTimeOffset.MinValue)];
-    }
-
-    private sealed class CountingRsa : RSA, IRemoteSigner
-    {
-        private readonly RSA _key;
-        private int _async;
-        private int _sync;
-
-        public CountingRsa(RSA key)
-        {
-            _key = key;
-            KeySizeValue = key.KeySize;
-            LegalKeySizesValue = [new KeySizes(key.KeySize, key.KeySize, 0)];
-        }
-
-        public int AsyncSigns => Volatile.Read(ref _async);
-
-        public int SyncSigns => Volatile.Read(ref _sync);
-
-        public override RSAParameters ExportParameters(bool includePrivateParameters) =>
-            includePrivateParameters ? throw new CryptographicException("The private key stays remote.") : _key.ExportParameters(false);
-
-        public override void ImportParameters(RSAParameters parameters) => throw new NotSupportedException();
-
-        public override byte[] SignHash(byte[] hash, HashAlgorithmName hashAlgorithm, RSASignaturePadding padding)
-        {
-            Interlocked.Increment(ref _sync);
-            return _key.SignHash(hash, hashAlgorithm, padding);
-        }
-
-        public async Task<byte[]> SignHashAsync(byte[] hash, HashAlgorithmName hashAlgorithm, RSASignaturePadding padding, CancellationToken cancellationToken)
-        {
-            await Task.Yield();
-            Interlocked.Increment(ref _async);
-            return _key.SignHash(hash, hashAlgorithm, padding);
-        }
-
-        public override bool VerifyHash(byte[] hash, byte[] signature, HashAlgorithmName hashAlgorithm, RSASignaturePadding padding) =>
-            _key.VerifyHash(hash, signature, hashAlgorithm, padding);
-
-        public override byte[] Encrypt(byte[] data, RSAEncryptionPadding padding) => _key.Encrypt(data, padding);
-
-        public override byte[] Decrypt(byte[] data, RSAEncryptionPadding padding) => throw new NotSupportedException();
-    }
 }

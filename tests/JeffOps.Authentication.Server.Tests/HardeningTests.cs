@@ -9,7 +9,7 @@ using Microsoft.IdentityModel.Tokens;
 
 namespace JeffOps.Authentication.Server.Tests;
 
-public sealed partial class HardeningTests
+public partial class HardeningTests
 {
     private const string JwtClient = "jwt-svc";
     private const string DeviceClient = "tv-app";
@@ -284,7 +284,10 @@ public sealed partial class HardeningTests
 
     // ---- Helpers -------------------------------------------------------------------------------------------------------
 
-    private static Task<TokenServerHost> StartAsync(string? jwks = null, Dictionary<string, string?>? extra = null)
+    /// <summary>Which keys the servers of these tests sign with; the local-signing run overrides it (review M3).</summary>
+    protected virtual ServerKeys Keys => ServerKeys.Database;
+
+    private Task<TokenServerHost> StartAsync(string? jwks = null, Dictionary<string, string?>? extra = null)
     {
         var settings = new Dictionary<string, string?>
         {
@@ -315,7 +318,7 @@ public sealed partial class HardeningTests
             settings[key] = value;
         }
 
-        return TokenServerHost.StartAsync(settings);
+        return TokenServerHost.StartAsync(settings, keys: Keys);
     }
 
     private static string JwksOf(RSA key)
