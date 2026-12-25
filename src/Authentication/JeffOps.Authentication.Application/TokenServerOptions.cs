@@ -87,6 +87,20 @@ public sealed class TokenServerOptions
     public TimeSpan PruneAfter { get; set; } = TimeSpan.FromDays(14);
 
     /// <summary>
+    /// How long the store keeps the short-lived entries anyone can make it write (pushed authorization requests, device and
+    /// user codes, the state of a sign-in at an upstream provider) and authorization codes once they have expired. They are
+    /// deleted every minute, on this horizon rather than <see cref="PruneAfter"/>: nothing reads them after expiry, and no
+    /// reuse check needs them (a code is single-use and lives minutes). At most 1 hour. Default: 5 minutes.
+    /// </summary>
+    public TimeSpan ShortLivedRetention { get; set; } = TimeSpan.FromMinutes(5);
+
+    /// <summary>Bounds on pushed authorization requests (PAR, D32).</summary>
+    public PushedAuthorizationOptions Par { get; } = new();
+
+    /// <summary>Protocol features a deployment can switch off when none of its clients uses them. All on by default.</summary>
+    public TokenServerFeatures Features { get; } = new();
+
+    /// <summary>
     /// How often each instance prunes spent tokens and authorizations, starting within a minute of startup (at a random
     /// moment, so instances don't prune together). Zero disables it, for hosts that prune them themselves; expired replay
     /// entries and sessions are still deleted every minute. Default: 1 hour.
@@ -102,6 +116,60 @@ public sealed class TokenServerOptions
     /// </summary>
     public string ExtensionGrantType(string name) =>
         name.StartsWith("urn:", StringComparison.Ordinal) ? name : $"{ExtensionGrantNamespace}:{name}";
+}
+
+/// <summary>
+/// Bounds on what a pushed authorization request may store (D32), bound from <c>JeffOps:TokenServer:Par</c>. A larger request
+/// is refused with <c>invalid_request</c> before anything is stored. OpenIddict-based clients (the BFF among them) send a sealed
+/// state token of about 2 KB as <c>state</c>: such a client can push only with <see cref="MaxStateLength"/> raised to about 2048.
+/// </summary>
+public sealed class PushedAuthorizationOptions
+{
+    /// <summary>The longest <c>state</c>, in UTF-16 characters (<see cref="string.Length"/>): 64 to 4096. Default: 512.</summary>
+    public int MaxStateLength { get; set; } = 512;
+
+    /// <summary>
+    /// The most a request's parameters (names and values) may add up to, in UTF-8 bytes (as stored, not UTF-16 characters):
+    /// 1024 to 65536. Default: 8192.
+    /// </summary>
+    public int MaxParametersBytes { get; set; } = 8 * 1024;
+
+    /// <summary>
+    /// How long a pushed request can be used (its <c>request_uri</c>'s <c>expires_in</c>): 1 to 15 minutes. Default: 10 minutes.
+    /// The browser comes back to <c>connect/authorize?request_uri=…</c> after signing in, MFA included, so this must cover a
+    /// whole sign-in.
+    /// </summary>
+    public TimeSpan RequestLifetime { get; set; } = TimeSpan.FromMinutes(10);
+}
+
+/// <summary>
+/// Switches for what the token server offers (docs/DESIGN.md D33). Off, a feature is gone, not just refused: its endpoint isn't
+/// served and discovery doesn't advertise it, its grant type is unsupported, and its module maps no routes. A client configured
+/// with a grant that is switched off stops the server at startup. All on by default. Bound from
+/// <c>JeffOps:TokenServer:Features</c>.
+/// </summary>
+public sealed class TokenServerFeatures
+{
+    /// <summary>The introspection endpoint (RFC 7662, <c>connect/introspect</c>).</summary>
+    public bool Introspection { get; set; } = true;
+
+    /// <summary>The <c>client_credentials</c> grant (service principals).</summary>
+    public bool ClientCredentials { get; set; } = true;
+
+    /// <summary>The JWT bearer grant (RFC 7523, <c>urn:ietf:params:oauth:grant-type:jwt-bearer</c>): workload identity federation.</summary>
+    public bool JwtBearer { get; set; } = true;
+
+    /// <summary>The personal access token grant (<see cref="TokenServerOptions.PatGrantType"/>).</summary>
+    public bool PersonalAccessTokens { get; set; } = true;
+
+    /// <summary>SCIM provisioning (the Enterprise module's <c>scim/v2</c> routes).</summary>
+    public bool Scim { get; set; } = true;
+
+    /// <summary>OpenID Connect providers tenants register themselves (<c>signin/oidc/tenant-oidc-{id}</c>).</summary>
+    public bool TenantOidc { get; set; } = true;
+
+    /// <summary>SAML providers tenants register themselves (<c>signin/saml/tenant-{id}</c>).</summary>
+    public bool TenantSaml { get; set; } = true;
 }
 
 /// <summary>The strong-authentication policy (docs/DESIGN.md §8.1).</summary>
@@ -203,8 +271,19 @@ public sealed class ClientDefinition
     /// </summary>
     public string? JsonWebKeySet { get; set; }
 
-    /// <summary>Whether authorization requests must be pushed first (PAR, RFC 9126). Default: false.</summary>
+    /// <summary>
+    /// Whether the client may push its authorization requests (PAR, RFC 9126, <c>connect/par</c>). Opt-in: a pushed request is
+    /// stored until it is used or expires, so only clients that push may. While no client may, the endpoint isn't served.
+    /// <see cref="RequirePushedAuthorization"/> implies it. Default: false.
+    /// </summary>
+    public bool AllowPushedAuthorization { get; set; }
+
+    /// <summary>Whether authorization requests must be pushed first (PAR, RFC 9126). Implies <see cref="AllowPushedAuthorization"/>. Default: false.</summary>
     public bool RequirePushedAuthorization { get; set; }
+
+    /// <summary>Whether the client may push requests: <see cref="AllowPushedAuthorization"/> or <see cref="RequirePushedAuthorization"/>, for a code-flow client.</summary>
+    public bool PushesAuthorization =>
+        (AllowPushedAuthorization || RequirePushedAuthorization) && GrantTypes.Any(grant => string.Equals(grant.Trim(), "authorization_code", StringComparison.Ordinal));
 
     /// <summary>Whether every token request must carry a DPoP proof, so tokens are bound to the client's key (RFC 9449). Default: false.</summary>
     public bool RequireDpop { get; set; }

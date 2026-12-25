@@ -13,8 +13,18 @@ public sealed partial class Login
     /// The page's own policy: its stylesheet, nothing else loads; forms may go to this server and, through redirects, to
     /// identity providers (browsers apply form-action to the redirect chain).
     /// </summary>
-    internal const string ContentSecurityPolicy =
-        "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self' https:; frame-ancestors 'none'; base-uri 'self'";
+    /// <summary>
+    /// The sign-in pages' CSP. <c>form-action</c> lists where a post may end up after its redirects (the providers, the clients'
+    /// redirect URIs: <see cref="Application.Federation.ILoginFormTargets"/>), any https origin only with tenant providers.
+    /// </summary>
+    internal static string ContentSecurityPolicyFor(HttpContext http)
+    {
+        var origins = http.RequestServices.GetService(typeof(Application.Federation.ILoginFormTargets)) is Application.Federation.ILoginFormTargets targets
+            ? targets.Origins
+            : null;
+        var formAction = origins is null ? "'self' https:" : string.Join(' ', origins.Prepend("'self'"));
+        return $"default-src 'none'; style-src 'self'; img-src 'self' data:; form-action {formAction}; frame-ancestors 'none'; base-uri 'self'";
+    }
 
     private static readonly Dictionary<string, string> Messages = new(StringComparer.Ordinal)
     {
@@ -31,6 +41,7 @@ public sealed partial class Login
         ["reauthentication_required"] = "This application asked you to sign in again, and your sign-in provider didn't. Try again.",
         ["too_many_requests"] = "Too many sign-in attempts. Wait a minute and try again.",
         ["provider_not_allowed"] = "Sign in with one of the options below for this application.",
+        ["busy"] = "Many sign-ins were started from your network just now. Wait a minute and try again.",
     };
 
     /// <summary>
@@ -73,7 +84,7 @@ public sealed partial class Login
     {
         if (context is { Response.HasStarted: false } http)
         {
-            http.Response.Headers.ContentSecurityPolicy = ContentSecurityPolicy;
+            http.Response.Headers.ContentSecurityPolicy = ContentSecurityPolicyFor(http);
             http.Response.Headers.CacheControl = "no-store";
         }
     }

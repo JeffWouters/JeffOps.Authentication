@@ -41,6 +41,13 @@ public static partial class SamlEndpoints
     public static IEndpointRouteBuilder MapJeffOpsSaml(this IEndpointRouteBuilder endpoints)
     {
         ArgumentNullException.ThrowIfNull(endpoints);
+
+        // No SAML provider at all (none configured, and tenants' switched off with TokenServerFeatures.TenantSaml): no routes.
+        if (endpoints.ServiceProvider.GetService<SamlProviders>() is null)
+        {
+            return endpoints;
+        }
+
         var group = endpoints.MapGroup(Prefix).AllowAnonymous().ExcludeFromDescription();
         group.MapGet("{provider}", Start);
         group.MapPost("{provider}/acs", AssertionConsumerAsync).DisableAntiforgery();

@@ -72,6 +72,81 @@ public sealed class FederationTests
             cookieSignIn: true);
     }
 
+    [Fact]
+    public async Task Sign_ins_started_upstream_are_limited_per_address_only_and_store_nothing()
+    {
+        // Nothing is stored for an upstream sign-in (its state travels with the browser), so there is no budget across
+        // addresses for a few callers to use up; one address, an IPv6 caller by its /48, is held to a few a minute (D34).
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(
+            upstream,
+            new()
+            {
+                ["JeffOps:TokenServer:Federation:OpenRegistration"] = "true",
+                ["JeffOps:RateLimiting:UpstreamSignInsPerAddress:PermitLimit"] = "2",
+            },
+            configure: builder => builder.Services.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter, RateLimitTests.AddressFromHeaderFilter>());
+        var tokensBefore = await TokenRowsAsync(downstream);
+
+        async Task<HttpResponseMessage> StartFromAsync(string address)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "signin/upstream?returnUrl=%2Fdone");
+            request.Headers.Add(RateLimitTests.AddressHeader, address);
+            return await downstream.Client.SendAsync(request, TestContext.Current.CancellationToken);
+        }
+
+        (await StartFromAsync("2001:db8:1:1::1")).Headers.Location!.Host.ShouldBe("upstream.test");
+        (await StartFromAsync("2001:db8:1:2::1")).Headers.Location!.Host.ShouldBe("upstream.test");
+
+        // A person is at the other end: back to the login page, which asks them to try again shortly.
+        using var busy = await StartFromAsync("2001:db8:1:ffff::1");
+        busy.StatusCode.ShouldBe(HttpStatusCode.Redirect, "the same /48");
+        busy.Headers.Location!.OriginalString.ShouldBe("/account/login?returnUrl=%2Fdone&error=busy");
+        busy.Headers.RetryAfter.ShouldNotBeNull();
+
+        for (var i = 0; i < 20; i++)
+        {
+            (await StartFromAsync($"203.0.113.{i}")).Headers.Location!.Host.ShouldBe("upstream.test", $"address {i}: others aren't held up");
+        }
+
+        (await TokenRowsAsync(downstream)).ShouldBe(tokensBefore, "no state is stored for a sign-in started upstream");
+
+        downstream.Time.Advance(TimeSpan.FromMinutes(1));
+        (await StartFromAsync("2001:db8:1:ffff::1")).Headers.Location!.Host.ShouldBe("upstream.test");
+    }
+
+    [Fact]
+    public async Task A_provider_s_answer_signs_in_once_without_a_stored_state()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream);
+        var upstreamAccount = (await upstream.CreateAccountAsync("lin@upstream.example")).Id;
+        using var browser = new Browser(downstream);
+
+        var challenge = await browser.GetAsync(downstream, "signin/upstream?returnUrl=%2Fdone");
+        using var authorize = new HttpRequestMessage(HttpMethod.Get, challenge.Headers.Location!.PathAndQuery);
+        authorize.Headers.Add(HeaderSignIn.Header, $"{upstreamAccount}|pwd,mfa|{upstream.Time.GetUtcNow().ToUnixTimeSeconds()}");
+        var answer = (await upstream.Client.SendAsync(authorize, TestContext.Current.CancellationToken)).Headers.Location!;
+
+        (await BackFromProviderAsync(downstream, browser, answer)).Headers.Location!.OriginalString.ShouldBe("/done");
+
+        // The same answer again, from the same browser: the state isn't stored, but the sign-in doesn't happen twice.
+        var replayed = await BackFromProviderAsync(downstream, browser, answer);
+        replayed.Headers.Location?.OriginalString.ShouldNotBe("/done");
+
+        // And from another browser, without the first one's request forgery protection cookie.
+        using var stranger = new Browser(downstream);
+        var elsewhere = await BackFromProviderAsync(downstream, stranger, answer);
+        elsewhere.Headers.Location?.OriginalString.ShouldNotBe("/done");
+    }
+
+    private static async Task<int> TokenRowsAsync(TokenServerHost host)
+    {
+        await using var scope = host.Services.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<Infrastructure.Persistence.AuthenticationDbContext>()
+            .Set<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreToken>().CountAsync(TestContext.Current.CancellationToken);
+    }
+
     /// <summary>Plays the browser: follows the redirects between the two servers, carrying each one's cookies.</summary>
     private static async Task<HttpResponseMessage> SignInThroughUpstreamAsync(TokenServerHost downstream, TokenServerHost upstream, Browser browser, Guid upstreamAccount, string returnUrl = "/done")
     {
@@ -193,8 +268,8 @@ public sealed class FederationTests
         {
             ["JeffOps:TokenServer:Federation:OpenRegistration"] = "true",
             ["JeffOps:TokenServer:Clients:0:ForwardUpstreamIdentity"] = "true",
-            ["JeffOps:TokenServer:Clients:0:UpstreamClaims:0"] = "email_verified",
-        });
+            ["JeffOps:TokenServer:Clients:0:UpstreamClaims:0"] = "roles",
+        }, configure: Reporting(new ReportedRoles { Value = "Reader" }));
         var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
         using var browser = new Browser(downstream);
 
@@ -207,13 +282,81 @@ public sealed class FederationTests
         tokens.Claims("idp").ShouldBe(["upstream"]);
         tokens.Claims("idp_iss").ShouldBe(["https://upstream.test"]);
         tokens.Claims("idp_sub").ShouldBe([upstreamAccount.Id.ToString()]);
-        tokens.Claims("email_verified").ShouldBe(["true"]);
+        tokens.Claims("roles").ShouldBe(["Reader"]);
+        tokens.Claims("email_verified").ShouldBe(["true"], "this server's own claim, from the account");
         new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(tokens.IdToken!).Claims.ShouldNotContain(claim => claim.Type.StartsWith("idp", StringComparison.Ordinal), "access tokens only");
 
         var refreshed = await downstream.RefreshAsync(tokens.RefreshToken!);
         refreshed.Claims("idp_sub").ShouldBe([upstreamAccount.Id.ToString()]);
-        refreshed.Claims("email_verified").ShouldBe(["true"]);
+        refreshed.Claims("roles").ShouldBe(["Reader"]);
     }
+
+    [Fact]
+    public async Task A_role_the_provider_withdrew_leaves_the_access_tokens_at_its_next_check()
+    {
+        // The provider reports a role in every ID token, refreshed ones too, as Entra reports wids.
+        var roles = new ReportedRoles { Value = "Global Administrator" };
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(
+            upstream,
+            new()
+            {
+                ["JeffOps:TokenServer:Federation:OpenRegistration"] = "true",
+                ["JeffOps:TokenServer:Clients:0:UpstreamClaims:0"] = "roles",
+            },
+            configureProvider: provider =>
+            {
+                provider.SessionCheckInterval = TimeSpan.FromMinutes(15);
+                provider.IdentityTokenClaims.Add("roles");
+            },
+            configure: Reporting(roles));
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        using var browser = new Browser(downstream);
+        var (authorize, verifier) = AuthorizePath("openid offline_access api");
+        var callback = await SignInThroughUpstreamAsync(downstream, upstream, browser, upstreamAccount.Id, returnUrl: authorize);
+        var code = await browser.GetAsync(downstream, callback.Headers.Location!.OriginalString);
+        var tokens = await RedeemAsync(downstream, code.Headers.Location!, verifier);
+        tokens.Claims("roles").ShouldBe(["Global Administrator"]);
+
+        // A check whose new ID token still reports the role keeps it.
+        Advance(TimeSpan.FromMinutes(16), upstream, downstream);
+        var checkedOnce = await downstream.RefreshAsync(tokens.RefreshToken!);
+        checkedOnce.Claims("roles").ShouldBe(["Global Administrator"], checkedOnce.Body.ToString());
+
+        // The provider withdraws it. Within the interval it isn't asked …
+        roles.Value = null;
+        Advance(TimeSpan.FromMinutes(5), upstream, downstream);
+        var early = await downstream.RefreshAsync(checkedOnce.RefreshToken!);
+        early.Claims("roles").ShouldBe(["Global Administrator"], early.Body.ToString());
+
+        // … at the next check its new ID token counts, for this refresh and the ones after it.
+        Advance(TimeSpan.FromMinutes(11), upstream, downstream);
+        var late = await downstream.RefreshAsync(early.RefreshToken!);
+        late.AccessToken.ShouldNotBeNull(late.Body.ToString());
+        late.Claims("roles").ShouldBeEmpty();
+        Advance(TimeSpan.FromMinutes(1), upstream, downstream);
+        (await downstream.RefreshAsync(late.RefreshToken!)).Claims("roles").ShouldBeEmpty();
+    }
+
+    /// <summary>The role the provider reports in its ID tokens; null: none.</summary>
+    private sealed class ReportedRoles
+    {
+        public string? Value { get; set; }
+    }
+
+    private static Action<Microsoft.AspNetCore.Builder.WebApplicationBuilder> Reporting(ReportedRoles roles) => builder =>
+        builder.Services.AddOpenIddict().AddClient().AddEventHandler<OpenIddict.Client.OpenIddictClientEvents.ProcessAuthenticationContext>(handler => handler
+            .UseInlineHandler(context =>
+            {
+                if (roles.Value is { } role && context.MergedPrincipal?.Identity is ClaimsIdentity identity)
+                {
+                    identity.AddClaim(new Claim("roles", role));
+                }
+
+                return default;
+            })
+            .SetOrder(OpenIddict.Client.OpenIddictClientHandlers.PopulateMergedPrincipal.Descriptor.Order + 1)
+            .SetType(OpenIddict.Client.OpenIddictClientHandlerType.Custom));
 
     [Fact]
     public async Task A_session_the_provider_ended_ends_here_at_its_next_check()
@@ -236,6 +379,174 @@ public sealed class FederationTests
         late.Code.ShouldBe(GrantErrors.SessionRevoked);
         await using var scope = downstream.Services.CreateAsyncScope();
         (await scope.ServiceProvider.GetRequiredService<IEndedSessions>().IsEndedAsync(SessionOf(tokens), TestContext.Current.CancellationToken)).ShouldBeTrue();
+    }
+
+    [Theory]
+    [InlineData("another")]
+    [InlineData("")]
+    public async Task A_check_whose_ID_token_is_about_another_user_or_unreadable_ends_the_session(string reported)
+    {
+        var subject = new ReportedRoles();
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(
+            upstream,
+            configureProvider: provider => provider.SessionCheckInterval = TimeSpan.FromMinutes(15),
+            configure: builder => builder.Services.AddOpenIddict().AddClient().AddEventHandler<OpenIddict.Client.OpenIddictClientEvents.ProcessAuthenticationContext>(handler => handler
+                .UseInlineHandler(context =>
+                {
+                    if (subject.Value is { } other && context.MergedPrincipal?.Identity is ClaimsIdentity identity)
+                    {
+                        foreach (var claim in identity.FindAll("sub").ToList())
+                        {
+                            identity.RemoveClaim(claim);
+                        }
+
+                        if (other.Length > 0)
+                        {
+                            identity.AddClaim(new Claim("sub", other));
+                        }
+                    }
+
+                    return default;
+                })
+                .SetOrder(OpenIddict.Client.OpenIddictClientHandlers.PopulateMergedPrincipal.Descriptor.Order + 1)
+                .SetType(OpenIddict.Client.OpenIddictClientHandlerType.Custom)));
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        var tokens = await SignInForTokensAsync(downstream, upstream, upstreamAccount.Id);
+
+        // A check about the same user keeps the session.
+        Advance(TimeSpan.FromMinutes(16), upstream, downstream);
+        var same = await downstream.RefreshAsync(tokens.RefreshToken!);
+        same.AccessToken.ShouldNotBeNull(same.Body.ToString());
+
+        // The provider's new ID token names someone else, or no one: the session ends.
+        subject.Value = reported.Length > 0 ? Guid.NewGuid().ToString() : string.Empty;
+        Advance(TimeSpan.FromMinutes(16), upstream, downstream);
+        var other = await downstream.RefreshAsync(same.RefreshToken!);
+        other.Error.ShouldBe("invalid_grant", other.Body.ToString());
+        other.Code.ShouldBe(GrantErrors.SessionRevoked);
+    }
+
+    [Fact]
+    public async Task Signing_out_deletes_the_provider_s_refresh_token_at_once()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream, configureProvider: provider => provider.SessionCheckInterval = TimeSpan.FromMinutes(15));
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        var tokens = await SignInForTokensAsync(downstream, upstream, upstreamAccount.Id);
+        var session = SessionOf(tokens);
+        await using var scope = downstream.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
+        (await db.ProviderSessions.CountAsync(entry => entry.SessionId == session, TestContext.Current.CancellationToken)).ShouldBe(1);
+        var accountId = await db.ProviderSessions.Where(entry => entry.SessionId == session).Select(entry => entry.AccountId).SingleAsync(TestContext.Current.CancellationToken);
+
+        await scope.ServiceProvider.GetRequiredService<IEndedSessions>().EndAsync(session, accountId, downstream.Time.GetUtcNow(), TestContext.Current.CancellationToken);
+
+        (await db.ProviderSessions.CountAsync(entry => entry.SessionId == session, TestContext.Current.CancellationToken)).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task A_sign_out_whose_second_write_fails_is_still_recorded_and_keeps_the_provider_check()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream, configureProvider: provider => provider.SessionCheckInterval = TimeSpan.FromMinutes(15));
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        var tokens = await SignInForTokensAsync(downstream, upstream, upstreamAccount.Id);
+        var session = SessionOf(tokens);
+        await using var optionsScope = downstream.Services.CreateAsyncScope();
+        var options = optionsScope.ServiceProvider.GetRequiredService<DbContextOptions<AuthenticationDbContext>>();
+        await using var failing = new AuthenticationDbContext(new DbContextOptionsBuilder<AuthenticationDbContext>(options).AddInterceptors(new FailingWrites { Fails = "DELETE", Table = "ProviderSessions", On = true }).Options);
+        var accountId = await failing.ProviderSessions.Where(entry => entry.SessionId == session).Select(entry => entry.AccountId).SingleAsync(TestContext.Current.CancellationToken);
+
+        // The provider's row can't be deleted (a transient error): the session is ended regardless, the row left to maintenance.
+        await new JeffOps.Authentication.Infrastructure.Server.DatabaseEndedSessions(
+                failing, Microsoft.Extensions.Logging.Abstractions.NullLogger<JeffOps.Authentication.Infrastructure.Server.DatabaseEndedSessions>.Instance)
+            .EndAsync(session, accountId, downstream.Time.GetUtcNow(), TestContext.Current.CancellationToken);
+        (await failing.ProviderSessions.CountAsync(entry => entry.SessionId == session, TestContext.Current.CancellationToken)).ShouldBe(1);
+
+        await using var scope = downstream.Services.CreateAsyncScope();
+        (await scope.ServiceProvider.GetRequiredService<IEndedSessions>().IsEndedAsync(session, TestContext.Current.CancellationToken)).ShouldBeTrue();
+        var refused = await downstream.RefreshAsync(tokens.RefreshToken!);
+        refused.Error.ShouldBe("invalid_grant", refused.Body.ToString());
+    }
+
+    [Fact]
+    public async Task A_refused_session_whose_ended_row_can_t_be_stored_is_refused_again_at_the_next_refresh()
+    {
+        var writes = new FailingWrites { Fails = "INSERT", Table = "EndedSessions" };
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(
+            upstream,
+            configureProvider: provider => provider.SessionCheckInterval = TimeSpan.FromMinutes(15),
+            configure: builder => builder.Services.ConfigureDbContext<AuthenticationDbContext>(options => options.AddInterceptors(writes)));
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        var tokens = await SignInForTokensAsync(downstream, upstream, upstreamAccount.Id);
+        var session = SessionOf(tokens);
+
+        // The provider refuses the session, and the ended session can't be stored: no tokens, and the provider's row stays.
+        await upstream.WithAccountAsync(upstreamAccount.Id, account => account.Disable(upstream.Time.GetUtcNow()));
+        Advance(TimeSpan.FromMinutes(16), upstream, downstream);
+        writes.On = true;
+        using (var failed = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["grant_type"] = "refresh_token", ["refresh_token"] = tokens.RefreshToken!, ["client_id"] = TokenServerHost.BffClient, ["client_secret"] = TokenServerHost.BffSecret,
+        }))
+        {
+            // The test server hands the request's exception to the caller; a real host answers 500.
+            // (wrapped in a DbUpdateException or not, depending on the database's batching).
+            var failure = await Should.ThrowAsync<Exception>(
+                () => downstream.Client.PostAsync(new Uri("connect/token", UriKind.Relative), failed, TestContext.Current.CancellationToken));
+            (failure as InvalidOperationException ?? failure.InnerException).ShouldBeOfType<InvalidOperationException>();
+        }
+
+        await using (var scope = downstream.Services.CreateAsyncScope())
+        {
+            (await scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>().ProviderSessions
+                .CountAsync(entry => entry.SessionId == session, TestContext.Current.CancellationToken)).ShouldBe(1, "the session stays checked with its provider");
+        }
+
+        // The next refresh asks the provider again and is refused again; now the session is recorded as ended.
+        writes.On = false;
+        var again = await downstream.RefreshAsync(tokens.RefreshToken!);
+        again.Error.ShouldBe("invalid_grant", again.Body.ToString());
+        await using var after = downstream.Services.CreateAsyncScope();
+        (await after.ServiceProvider.GetRequiredService<IEndedSessions>().IsEndedAsync(session, TestContext.Current.CancellationToken)).ShouldBeTrue();
+        (await after.ServiceProvider.GetRequiredService<AuthenticationDbContext>().ProviderSessions
+            .CountAsync(entry => entry.SessionId == session, TestContext.Current.CancellationToken)).ShouldBe(0);
+    }
+
+    /// <summary>Fails the writes of one kind (<see cref="Fails"/>: INSERT or DELETE) to one table while <see cref="On"/>.</summary>
+    private sealed class FailingWrites : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        public required string Fails { get; init; }
+
+        public required string Table { get; init; }
+
+        public bool On { get; set; }
+
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> NonQueryExecutingAsync(
+            System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            Check(command);
+            return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader>> ReaderExecutingAsync(
+            System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            Check(command);
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        private void Check(System.Data.Common.DbCommand command)
+        {
+            if (On && command.CommandText.Contains(Fails + " ", StringComparison.OrdinalIgnoreCase) && command.CommandText.Contains(Table, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("The database is unavailable.");
+            }
+        }
     }
 
     [Fact]
@@ -303,7 +614,7 @@ public sealed class FederationTests
         var code = await browser.GetAsync(downstream, callback.Headers.Location!.OriginalString);
         var tokens = await RedeemAsync(downstream, code.Headers.Location!, verifier);
 
-        tokens.Access.Claims.ShouldNotContain(claim => claim.Type == "idp" || claim.Type == "idp_iss" || claim.Type == "idp_sub" || claim.Type == "email_verified");
+        tokens.Access.Claims.ShouldNotContain(claim => claim.Type == "idp" || claim.Type == "idp_iss" || claim.Type == "idp_sub");
     }
 
     [Fact]
@@ -519,6 +830,32 @@ public sealed class FederationTests
         html.ShouldContain("href=\"/signin/upstream?returnUrl=%2Fconnect%2Fauthorize\"");
         html.ShouldContain("Accounts from your organization");
         response.Headers.GetValues("Content-Security-Policy").Single().ShouldContain("default-src 'none'");
+    }
+
+    [Fact]
+    public async Task Without_tenant_providers_sign_in_forms_may_only_end_up_at_the_providers_and_the_clients()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream, new()
+        {
+            ["JeffOps:TokenServer:Federation:OpenRegistration"] = "true",
+            ["JeffOps:TokenServer:Features:TenantOidc"] = "false",
+            ["JeffOps:TokenServer:Features:TenantSaml"] = "false",
+            ["JeffOps:TokenServer:Federation:FormActionOrigins:upstream:0"] = "https://login.upstream.test/common",
+            ["JeffOps:TokenServer:Federation:FormActionOrigins:upstream:1"] = "http://plain.upstream.test",
+            ["JeffOps:TokenServer:Federation:FormActionOrigins:nobody:0"] = "https://nobody.test",
+        });
+
+        var response = await downstream.Client.GetAsync(new Uri("account/login", UriKind.Relative), TestContext.Current.CancellationToken);
+
+        var policy = response.Headers.GetValues("Content-Security-Policy").Single();
+        policy.ShouldContain("form-action 'self' ");
+        policy.ShouldContain("https://upstream.test", customMessage: "the provider's authorization endpoint");
+        policy.ShouldContain("https://login.upstream.test", customMessage: "an extra origin configured for the provider");
+        policy.ShouldNotContain("plain.upstream.test", customMessage: "https only");
+        policy.ShouldNotContain("nobody.test", customMessage: "only for configured providers");
+        policy.ShouldContain("https://bff.test", customMessage: "a client's redirect URI");
+        policy.ShouldNotContain(" https:;", customMessage: "not any https origin");
     }
 
     // Two products, each with its own registration at the provider: "time" signs in through "upstream", "tickets" through
@@ -1140,6 +1477,25 @@ public sealed class UpstreamIdentityTests
         UpstreamIdentity.FromSignIn(signIn, new ClientDefinition { ClientId = "other" }, names).ShouldBeEmpty();
         var local = SignInPrincipal.Create(Guid.NewGuid(), AuthenticationStrength.Password, DateTimeOffset.UtcNow, names, "test", ClientProviders.Local, captured);
         UpstreamIdentity.FromSignIn(local, client, names).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void A_group_list_the_provider_left_out_reaches_the_client_as_overage_not_as_no_groups()
+    {
+        var names = ClaimNames.Default;
+        var overage = Provider(("_claim_names", "{\"groups\":\"src1\"}"), ("wids", "w1"));
+        UpstreamIdentity.IsOverage(overage, "groups").ShouldBeTrue();
+        UpstreamIdentity.IsOverage(overage, "wids").ShouldBeFalse();
+        UpstreamIdentity.IsOverage(Provider(("_claim_names", "not json")), "groups").ShouldBeFalse();
+        UpstreamIdentity.IsOverage(Provider(("groups", "g1"), ("_claim_names", "{\"groups\":\"src1\"}")), "groups").ShouldBeFalse();
+
+        var captured = UpstreamIdentity.Capture("entra-time", Login, overage, ["groups", "wids"]);
+        var signIn = SignInPrincipal.Create(Guid.NewGuid(), AuthenticationStrength.Password, DateTimeOffset.UtcNow, names, "test", "entra-time", captured);
+        var client = new ClientDefinition { ClientId = "time-web", ForwardUpstreamIdentity = true };
+        client.UpstreamClaims.Add("groups");
+
+        UpstreamIdentity.FromSignIn(signIn, client, names).Select(claim => $"{claim.Type}={claim.Value}").ShouldBe(
+            ["idp=entra-time", $"idp_iss={Login.Issuer}", $"idp_sub={Login.Subject}", "groups_overage=true"], ignoreOrder: true);
     }
 
     [Fact]

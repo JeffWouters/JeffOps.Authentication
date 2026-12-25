@@ -22,6 +22,9 @@ public sealed partial class Device
     /// <summary>The registered name of the application the code was issued to, once the code has been checked.</summary>
     private string? Client { get; set; }
 
+    /// <summary>When the device asked for the code (UTC), from the same ticket.</summary>
+    private DateTimeOffset? RequestedAt { get; set; }
+
     /// <summary>The outcome of a decision, from the <c>result</c> query value: <c>approved</c> or <c>denied</c>.</summary>
     [SupplyParameterFromQuery(Name = "result")]
     public string? Result { get; set; }
@@ -41,11 +44,11 @@ public sealed partial class Device
     {
         if (HttpContext is { Response.HasStarted: false } http)
         {
-            http.Response.Headers.ContentSecurityPolicy = Login.ContentSecurityPolicy;
+            http.Response.Headers.ContentSecurityPolicy = Login.ContentSecurityPolicyFor(http);
             http.Response.Headers.CacheControl = "no-store";
         }
 
-        Client = ClientNameFromTicket();
+        (Client, RequestedAt) = FromTicket();
 
         Message = (Result, Error) switch
         {
@@ -58,23 +61,23 @@ public sealed partial class Device
         };
     }
 
-    private string? ClientNameFromTicket()
+    private (string? Client, DateTimeOffset? RequestedAt) FromTicket()
     {
         if (string.IsNullOrEmpty(Consent) || HttpContext?.RequestServices.GetService(typeof(IDataProtectionProvider)) is not IDataProtectionProvider provider)
         {
-            return null;
+            return (null, null);
         }
 
         try
         {
             var json = provider.CreateProtector(DeviceConsentTicket.Purpose).ToTimeLimitedDataProtector().Unprotect(Consent);
             return DeviceConsentTicket.Deserialize(json) is { } ticket && string.Equals(ticket.UserCode, UserCode, StringComparison.Ordinal)
-                ? ticket.DisplayName
-                : null;
+                ? (ticket.DisplayName, ticket.RequestedAt)
+                : (null, null);
         }
         catch (System.Security.Cryptography.CryptographicException)
         {
-            return null;
+            return (null, null);
         }
     }
 }

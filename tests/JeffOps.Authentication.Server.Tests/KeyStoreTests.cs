@@ -1,3 +1,4 @@
+using JeffOps.Authentication.Application.Abstractions;
 using JeffOps.Authentication.Domain.Keys;
 using JeffOps.Authentication.Infrastructure.Keys;
 using JeffOps.Authentication.Infrastructure.Persistence;
@@ -91,6 +92,135 @@ public sealed class KeyStoreTests
         stored.Count(key => key.Use == KeyUse.Encryption).ShouldBe(1);
         instances.Select(instance => instance.GetSigningKeys().Single().KeyId).Distinct().ShouldHaveSingleItem();
         logs.Errors.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task While_another_provider_signs_the_database_creates_no_signing_keys_and_retires_its_old_ones_after_the_overlap()
+    {
+        var logs = new MalformedRequestTests.LevelledLogs();
+        await using var server = await TokenServerHost.StartAsync(configure: builder =>
+        {
+            builder.Services.AddSingleton<ILoggerProvider>(logs);
+            builder.Services.AddSingleton<ITokenKeyProvider, FixedKeys>();
+        });
+        var store = server.Services.GetRequiredService<DatabaseKeyStore>();
+        var settings = server.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<SigningKeyOptions>>().Value;
+        var credentials = server.Services.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<OpenIddict.Server.OpenIddictServerOptions>>();
+        store.GetEncryptionKeys().ShouldNotBeEmpty();
+        store.GetSigningKeys().ShouldBeEmpty();
+
+        // A signing key left from before the other provider took over: still published, for the tokens it signed.
+        StoredKey left;
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
+            left = store.CreateKey(KeyUse.Signing, server.Time.GetUtcNow(), TimeSpan.Zero);
+            db.StoredKeys.Add(left);
+            await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        var rotation = server.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>().OfType<KeyRotationService>().Single();
+        await rotation.RetireUnusedSigningKeysAsync(TestContext.Current.CancellationToken);
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        store.GetRetiringSigningKeys().Select(key => key.KeyId).ShouldBe([left.KeyId]);
+        credentials.CurrentValue.SigningCredentials.Select(credential => credential.Key.KeyId).ShouldBe(["fixed", left.KeyId], "the other provider signs; the old key only validates");
+        ((Microsoft.IdentityModel.Tokens.AsymmetricSecurityKey)credentials.CurrentValue.SigningCredentials[1].Key).PrivateKeyStatus
+            .ShouldBe(Microsoft.IdentityModel.Tokens.PrivateKeyStatus.DoesNotExist, "only its public half is handed to OpenIddict");
+
+        // A later start keeps the first start's time.
+        server.Time.Advance(settings.Overlap - TimeSpan.FromHours(1));
+        await rotation.RetireUnusedSigningKeysAsync(TestContext.Current.CancellationToken);
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        store.GetRetiringSigningKeys().ShouldHaveSingleItem();
+
+        server.Time.Advance(TimeSpan.FromHours(2));
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        store.GetRetiringSigningKeys().ShouldBeEmpty();
+        credentials.CurrentValue.SigningCredentials.Select(credential => credential.Key.KeyId).ShouldBe(["fixed"]);
+
+        var active = await ActiveKeysAsync(server);
+        active.ShouldNotContain(key => key.Use == KeyUse.Signing);
+        active.Count(key => key.Use == KeyUse.Encryption).ShouldBe(1);
+        logs.Messages.ShouldNotContain(message => message.StartsWith("Created signing key", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task The_encryption_key_rotates_while_another_provider_signs_and_a_successor_encrypts_only_once_every_instance_has_it()
+    {
+        await using var server = await TokenServerHost.StartAsync(configure: builder => builder.Services.AddSingleton<ITokenKeyProvider, FixedKeys>());
+        var store = server.Services.GetRequiredService<DatabaseKeyStore>();
+        var settings = server.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<SigningKeyOptions>>().Value;
+        var credentials = server.Services.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<OpenIddict.Server.OpenIddictServerOptions>>();
+        var rotation = server.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>().OfType<KeyRotationService>().Single();
+        var first = Modulus(store.GetEncryptionKeys().ShouldHaveSingleItem());
+        Encryptor(credentials).ShouldBe(first);
+
+        server.Time.Advance(settings.EncryptionRotationInterval + TimeSpan.FromMinutes(1));
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        store.GetEncryptionKeys().Count.ShouldBe(2);
+        Modulus(store.GetEncryptionKeys()[0]).ShouldBe(first, "a new key only decrypts until every instance has loaded it");
+        Encryptor(credentials).ShouldBe(first);
+        credentials.CurrentValue.EncryptionCredentials.Count.ShouldBe(2, "the server can already read what the new key encrypts");
+
+        server.Time.Advance(settings.ActivationDelay);
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        var second = Modulus(store.GetEncryptionKeys()[0]);
+        second.ShouldNotBe(first);
+        Encryptor(credentials).ShouldBe(second, "the server's credentials follow, though the database doesn't sign");
+
+        server.Time.Advance(settings.Overlap);
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        Modulus(store.GetEncryptionKeys().ShouldHaveSingleItem()).ShouldBe(second);
+        (await ActiveKeysAsync(server)).Count(key => key.Use == KeyUse.Encryption).ShouldBe(1);
+        (await ActiveKeysAsync(server)).ShouldNotContain(key => key.Use == KeyUse.Signing);
+    }
+
+    private static string Modulus(System.Security.Cryptography.RSA key) => Convert.ToBase64String(key.ExportParameters(false).Modulus!);
+
+    private static string Encryptor(Microsoft.Extensions.Options.IOptionsMonitor<OpenIddict.Server.OpenIddictServerOptions> credentials) =>
+        Modulus(((Microsoft.IdentityModel.Tokens.RsaSecurityKey)credentials.CurrentValue.EncryptionCredentials[0].Key).Rsa);
+
+    [Fact]
+    public async Task A_key_due_to_retire_never_signs_again_and_one_retired_in_the_past_is_gone()
+    {
+        await using var server = await TokenServerHost.StartAsync();
+        var store = server.Services.GetRequiredService<DatabaseKeyStore>();
+        var old = store.GetSigningKeys().ShouldHaveSingleItem().KeyId;
+
+        // Due to retire later (as after another provider signed): the database signs again with a fresh key.
+        await RetireAsync(server, old, server.Time.GetUtcNow().AddDays(1));
+        store.Reload();
+        store.GetSigningKeys().ShouldHaveSingleItem().KeyId.ShouldNotBe(old);
+        store.GetRetiringSigningKeys().Select(key => key.KeyId).ShouldBe([old], "it still validates what it signed");
+
+        // The compromise kill: retired in the past, it is neither used nor published.
+        await RetireAsync(server, old, server.Time.GetUtcNow().AddMinutes(-1));
+        store.Reload();
+        store.GetRetiringSigningKeys().ShouldBeEmpty();
+        store.GetSigningKeys().ShouldNotContain(key => key.KeyId == old);
+    }
+
+    private static async Task RetireAsync(TokenServerHost server, string keyId, DateTimeOffset at)
+    {
+        await using var scope = server.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
+        var id = Guid.ParseExact(keyId, "N");
+        await db.StoredKeys.Where(key => key.Id == id).ExecuteUpdateAsync(setters => setters.SetProperty(key => key.RetiredAt, at), TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task More_than_sixteen_signing_keys_fail_startup() =>
+        (await Should.ThrowAsync<InvalidOperationException>(() => TokenServerHost.StartAsync(configure: builder =>
+            builder.Services.AddSingleton<ITokenKeyProvider>(new FixedKeys(17))))).Message.ShouldContain("at most 16");
+
+    private sealed class FixedKeys(int count = 1) : ITokenKeyProvider
+    {
+        private readonly IReadOnlyList<SigningKey> _keys =
+            [.. Enumerable.Range(0, count).Select(i => new SigningKey(i == 0 ? "fixed" : $"fixed-{i}", System.Security.Cryptography.RSA.Create(2048), DateTimeOffset.MinValue))];
+
+        public event EventHandler? KeysChanged { add { } remove { } }
+
+        public IReadOnlyList<SigningKey> GetSigningKeys() => _keys;
     }
 
     private static async Task<List<StoredKey>> ActiveKeysAsync(TokenServerHost server)

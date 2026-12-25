@@ -1,8 +1,12 @@
+using System.Net;
 using System.Security.Claims;
 using JeffOps.Authentication.Application;
 using JeffOps.Authentication.Application.Abstractions;
+using JeffOps.Authentication.Application.Sessions;
+using JeffOps.Authentication.Abstractions.Claims;
 using JeffOps.Authentication.Domain.Accounts;
 using JeffOps.Authentication.SharedKernel.Domain;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
@@ -13,21 +17,22 @@ namespace JeffOps.Authentication.Infrastructure.Server;
 
 /// <summary>
 /// When an operator disables an account, or its sessions are revoked (credentials changed, "sign out everywhere"), its
-/// sessions end everywhere at once instead of at their next refresh: every token
-/// of the account is revoked here, and every client with a back-channel logout URI receives a signed
-/// <c>logout_token</c> (OpenID Connect Back-Channel Logout 1.0) so it can drop its server-side sessions too.
+/// sessions end everywhere at once instead of at their next refresh: every token of the account is revoked here, and every
+/// client with a back-channel logout URI that holds a grant of the account receives a signed <c>logout_token</c> (OpenID
+/// Connect Back-Channel Logout 1.0) so it can drop its server-side sessions too. Clients without a grant of the account are
+/// not told anything about it (AUTHN-10). A client that can't be reached is tried again for a few minutes
+/// (<see cref="BackchannelLogoutSender"/>).
 /// </summary>
-internal sealed partial class BackchannelLogoutNotifier(
+internal sealed class BackchannelLogoutNotifier(
     IOpenIddictTokenManager tokens,
-    ITokenKeyProvider keys,
-    IHttpClientFactory httpClientFactory,
+    IOpenIddictAuthorizationManager authorizations,
+    IOpenIddictApplicationManager applications,
+    BackchannelLogoutSender sender,
     IOptions<TokenServerOptions> options,
-    TimeProvider time,
-    ILogger<BackchannelLogoutNotifier> logger)
+    TimeProvider time)
     : IDomainEventHandler<AccountStatusChanged>, IDomainEventHandler<AccountSessionsRevoked>, IDomainEventHandler<AccountDeleted>, ISessionLogoutNotifier
 {
-    public const string HttpClientName = "JeffOps.BackchannelLogout";
-    private const string BackchannelLogoutEvent = "http://schemas.openid.net/event/backchannel-logout";
+    public const string HttpClientName = BackchannelLogoutSender.HttpClientName;
 
     public async Task HandleAsync(AccountStatusChanged domainEvent, CancellationToken cancellationToken)
     {
@@ -55,45 +60,209 @@ internal sealed partial class BackchannelLogoutNotifier(
     }
 
     /// <summary>
-    /// One session ended (the user signed out here): clients drop that session. Its refresh tokens are refused by the
-    /// refresh grant; the account's other sessions continue.
+    /// One session ended (the user signed out here, or a refresh token was used twice and its chain revoked): clients drop
+    /// that session. Its refresh tokens are refused by the refresh grant; the account's other sessions continue.
     /// </summary>
-    public Task SessionEndedAsync(Guid accountId, string sessionId, CancellationToken cancellationToken) =>
-        NotifyAllAsync(accountId.ToString(), sessionId, cancellationToken);
+    public async Task SessionEndedAsync(Guid accountId, string sessionId, CancellationToken cancellationToken)
+    {
+        var subject = accountId.ToString();
+        var clients = await ClientsHoldingGrantsAsync(subject, cancellationToken).ConfigureAwait(false);
+        await sender.SendAsync(clients, subject, sessionId, cancellationToken).ConfigureAwait(false);
+    }
 
     private async Task EndSessionsAsync(Guid accountId, CancellationToken cancellationToken)
     {
         var subject = accountId.ToString();
+
+        // Who held a grant is read before the grants are revoked; the revoked entries stay until pruned, but reading first
+        // doesn't depend on that.
+        var clients = await ClientsHoldingGrantsAsync(subject, cancellationToken).ConfigureAwait(false);
         await tokens.RevokeBySubjectAsync(subject, cancellationToken).ConfigureAwait(false);
-        await NotifyAllAsync(subject, sessionId: null, cancellationToken).ConfigureAwait(false);
+        await sender.SendAsync(clients, subject, sessionId: null, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Every client at once, each for at most <see cref="TokenServerOptions.BackchannelLogoutTimeout"/>.</summary>
-    private Task NotifyAllAsync(string subject, string? sessionId, CancellationToken cancellationToken) =>
-        Task.WhenAll(options.Value.Clients
-            .Where(client => client.BackchannelLogoutUri is not null)
-            .Select(client => NotifyAsync(client, subject, sessionId, cancellationToken)));
-
-    private async Task NotifyAsync(ClientDefinition client, string subject, string? sessionId, CancellationToken cancellationToken)
+    /// <summary>
+    /// The clients with a back-channel logout URI that held a grant of <paramref name="subject"/> within the longest session
+    /// lifetime: an authorization or a token created since then, whatever its state. A client whose tokens have all expired may
+    /// still keep a session of its own, so it is told too (AUTHN-10). Authorizations and tokens are pruned only after that
+    /// lifetime (<see cref="StoreMaintenance"/>), so none is missed.
+    /// </summary>
+    private async Task<IReadOnlyList<ClientDefinition>> ClientsHoldingGrantsAsync(string subject, CancellationToken cancellationToken)
     {
+        var withHook = options.Value.Clients.Where(client => client.BackchannelLogoutUri is not null).ToList();
+        if (withHook.Count == 0)
+        {
+            return [];
+        }
+
+        var now = time.GetUtcNow();
+        var since = now - options.Value.LongestSessionLifetime;
+        var applicationIds = new HashSet<string>(StringComparer.Ordinal);
+        await foreach (var authorization in authorizations.FindBySubjectAsync(subject, cancellationToken).ConfigureAwait(false))
+        {
+            if (await authorizations.GetCreationDateAsync(authorization, cancellationToken).ConfigureAwait(false) is not { } created || created >= since)
+            {
+                if (await authorizations.GetApplicationIdAsync(authorization, cancellationToken).ConfigureAwait(false) is { Length: > 0 } applicationId)
+                {
+                    applicationIds.Add(applicationId);
+                }
+            }
+        }
+
+        // Tokens without an authorization (a token exchange, for one) count the same way.
+        await foreach (var token in tokens.FindBySubjectAsync(subject, cancellationToken).ConfigureAwait(false))
+        {
+            var created = await tokens.GetCreationDateAsync(token, cancellationToken).ConfigureAwait(false);
+            var expires = await tokens.GetExpirationDateAsync(token, cancellationToken).ConfigureAwait(false);
+            if ((created is null || created >= since || expires is null || expires > now)
+                && await tokens.GetApplicationIdAsync(token, cancellationToken).ConfigureAwait(false) is { Length: > 0 } applicationId)
+            {
+                applicationIds.Add(applicationId);
+            }
+        }
+
+        var clientIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var applicationId in applicationIds)
+        {
+            if (await applications.FindByIdAsync(applicationId, cancellationToken).ConfigureAwait(false) is { } application
+                && await applications.GetClientIdAsync(application, cancellationToken).ConfigureAwait(false) is { } clientId)
+            {
+                clientIds.Add(clientId);
+            }
+        }
+
+        return [.. withHook.Where(client => clientIds.Contains(client.ClientId))];
+    }
+}
+
+/// <summary>
+/// Sends back-channel logouts: each client at once, for at most <see cref="TokenServerOptions.BackchannelLogoutTimeout"/>,
+/// then, while it can't be reached or answers 5xx, 408 or 429, again after 5, 10, 20, 30, 60 and 60 seconds (about three
+/// minutes), independent of the request that ended the session. Every attempt carries a new logout token that expires two
+/// minutes after it was made. Kept in memory: a restart drops the attempts still waiting (the tokens are revoked regardless).
+/// </summary>
+internal sealed partial class BackchannelLogoutSender(
+    ITokenKeyProvider keys,
+    IHttpClientFactory httpClientFactory,
+    IOptions<TokenServerOptions> options,
+    TimeProvider time,
+    ILogger<BackchannelLogoutSender> logger) : IHostedService, IDisposable
+{
+    public const string HttpClientName = "JeffOps.BackchannelLogout";
+
+    /// <summary>How long a logout token is valid.</summary>
+    public static readonly TimeSpan TokenLifetime = TimeSpan.FromMinutes(2);
+
+    /// <summary>The waits before each retry.</summary>
+    internal static readonly TimeSpan[] Retries =
+        [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60)];
+
+    /// <summary>At most this many logouts wait for a retry at once; more are dropped (and logged).</summary>
+    internal const int MaxWaiting = 1_000;
+
+    private const string BackchannelLogoutEvent = "http://schemas.openid.net/event/backchannel-logout";
+
+    private readonly CancellationTokenSource _stopping = new();
+    private int _waiting;
+
+    /// <summary>Tells <paramref name="clients"/> at once; those that couldn't be reached are tried again later.</summary>
+    public Task SendAsync(IReadOnlyList<ClientDefinition> clients, string subject, string? sessionId, CancellationToken cancellationToken) =>
+        Task.WhenAll(clients.Select(client => FirstAttemptAsync(client, subject, sessionId, cancellationToken)));
+
+    public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    public async Task StopAsync(CancellationToken cancellationToken) => await _stopping.CancelAsync().ConfigureAwait(false);
+
+    public void Dispose() => _stopping.Dispose();
+
+    private async Task FirstAttemptAsync(ClientDefinition client, string subject, string? sessionId, CancellationToken cancellationToken)
+    {
+        if (await AttemptAsync(client, subject, sessionId, cancellationToken).ConfigureAwait(false) == Outcome.TryAgain)
+        {
+            ScheduleRetry(client, subject, sessionId, attempt: 0);
+        }
+    }
+
+    private void ScheduleRetry(ClientDefinition client, string subject, string? sessionId, int attempt)
+    {
+        if (attempt >= Retries.Length)
+        {
+            LogGaveUp(logger, client.ClientId, Retries.Length + 1);
+            return;
+        }
+
+        if (Interlocked.Increment(ref _waiting) > MaxWaiting)
+        {
+            Interlocked.Decrement(ref _waiting);
+            LogTooMany(logger, client.ClientId);
+            return;
+        }
+
+        _ = RetryAsync(client, subject, sessionId, attempt);
+    }
+
+    private async Task RetryAsync(ClientDefinition client, string subject, string? sessionId, int attempt)
+    {
+        try
+        {
+            await Task.Delay(Retries[attempt], time, _stopping.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            Interlocked.Decrement(ref _waiting);
+            return;
+        }
+
+        Interlocked.Decrement(ref _waiting);
+        if (await AttemptAsync(client, subject, sessionId, _stopping.Token).ConfigureAwait(false) == Outcome.TryAgain)
+        {
+            ScheduleRetry(client, subject, sessionId, attempt + 1);
+        }
+    }
+
+    private enum Outcome
+    {
+        Done,
+        TryAgain,
+    }
+
+    private async Task<Outcome> AttemptAsync(ClientDefinition client, string subject, string? sessionId, CancellationToken cancellationToken)
+    {
+        if (_stopping.IsCancellationRequested)
+        {
+            return Outcome.Done;
+        }
+
         try
         {
             // The timeout is for the client's answer: signing the token (the first one loads the keys) doesn't count.
             using var content = new FormUrlEncodedContent(new Dictionary<string, string> { ["logout_token"] = CreateLogoutToken(client.ClientId, subject, sessionId) });
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopping.Token);
             timeout.CancelAfter(options.Value.BackchannelLogoutTimeout);
             using var response = await httpClientFactory.CreateClient(HttpClientName)
                 .PostAsync(client.BackchannelLogoutUri, content, timeout.Token).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
+            if (response.IsSuccessStatusCode)
             {
-                LogRefused(logger, client.ClientId, (int)response.StatusCode);
+                return Outcome.Done;
             }
+
+            LogRefused(logger, client.ClientId, (int)response.StatusCode);
+            return (int)response.StatusCode >= 500 || response.StatusCode is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests
+                ? Outcome.TryAgain
+                : Outcome.Done;
         }
 #pragma warning disable CA1031 // One unreachable or slow client must not stop the others; its tokens are revoked regardless.
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception exception)
 #pragma warning restore CA1031
         {
+            if (_stopping.IsCancellationRequested)
+            {
+                return Outcome.Done;
+            }
+
+            // A cancelled request (the user went away) still ends the session: the logout is tried again later.
             LogFailed(logger, exception, client.ClientId);
+            return Outcome.TryAgain;
         }
     }
 
@@ -108,6 +277,8 @@ internal sealed partial class BackchannelLogoutNotifier(
             Issuer = options.Value.Issuer?.AbsoluteUri,
             Audience = audience,
             IssuedAt = now.UtcDateTime,
+            NotBefore = now.UtcDateTime,
+            Expires = (now + TokenLifetime).UtcDateTime,
             Subject = new ClaimsIdentity(
                 sessionId is null
                     ? [new Claim("sub", subject), new Claim("jti", Guid.NewGuid().ToString("N"))]
@@ -123,4 +294,118 @@ internal sealed partial class BackchannelLogoutNotifier(
 
     [LoggerMessage(EventId = 8822, Level = LogLevel.Warning, Message = "Sending a back-channel logout to client {ClientId} failed.")]
     private static partial void LogFailed(ILogger logger, Exception exception, string clientId);
+
+    [LoggerMessage(EventId = 8823, Level = LogLevel.Error, Message = "Gave up telling client {ClientId} about a logout after {Attempts} attempts.")]
+    private static partial void LogGaveUp(ILogger logger, string clientId, int attempts);
+
+    [LoggerMessage(EventId = 8824, Level = LogLevel.Error, Message = "Too many back-channel logouts are waiting for a retry; client {ClientId} isn't tried again.")]
+    private static partial void LogTooMany(ILogger logger, string clientId);
+}
+
+/// <summary>
+/// A refresh token used again after its reuse leeway: OpenIddict revokes its chain (the session at that client) and refuses
+/// the request; here the session is ended on the server too (its other refresh tokens are refused, like after signing
+/// out) and the clients are told, so the notice and the server agree (AUTHN-10). Runs just before OpenIddict's token-entry
+/// check, for refresh tokens only.
+/// </summary>
+internal sealed class RefreshTokenReuse(
+    IOpenIddictTokenManager tokens,
+    IEndedSessions endedSessions,
+    ISessionLogoutNotifier notifier,
+    ReuseNotices notices,
+    ClaimNames names,
+    IOptions<TokenServerOptions> options,
+    TimeProvider time)
+{
+    public async Task CheckAsync(ClaimsPrincipal principal, CancellationToken cancellationToken)
+    {
+        if (!principal.HasTokenType(OpenIddictConstants.TokenTypeIdentifiers.RefreshToken)
+            || principal.GetTokenId() is not { Length: > 0 } tokenId
+            || !Guid.TryParse(principal.FindFirst(names.Subject)?.Value, out var accountId)
+            || SignInPrincipal.SessionId(principal, names) is not { } sessionId)
+        {
+            return;
+        }
+
+        if (await tokens.FindByIdAsync(tokenId, cancellationToken).ConfigureAwait(false) is not { } token
+            || !await tokens.HasStatusAsync(token, OpenIddictConstants.Statuses.Redeemed, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        // Within the leeway OpenIddict lets the token be used again (two tabs refreshing at once): no reuse.
+        if (await tokens.GetRedemptionDateAsync(token, cancellationToken).ConfigureAwait(false) is { } redeemed
+            && time.GetUtcNow() < redeemed + options.Value.RefreshTokenReuseLeeway)
+        {
+            return;
+        }
+
+        // Not the request's token: a client that gives up on the refused request mustn't leave the session half ended.
+        await endedSessions.EndAsync(sessionId, accountId, time.GetUtcNow(), CancellationToken.None).ConfigureAwait(false);
+
+        // Told again even when the session had already ended: the earlier notice may have been lost (a restart, retries
+        // used up). A repeated logout token is harmless to clients; at most one fan-out per session a minute.
+        if (notices.TryClaim(sessionId))
+        {
+            await notifier.SessionEndedAsync(accountId, sessionId, CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+}
+
+/// <summary>
+/// Which sessions' reuse notices went out in the last minute, so a burst of reuses of one session sends one fan-out. In
+/// memory and bounded: past <see cref="MaxSessions"/> recent sessions, a notice is sent rather than suppressed.
+/// </summary>
+internal sealed class ReuseNotices(TimeProvider time)
+{
+    internal const int MaxSessions = 10_000;
+
+    internal static readonly TimeSpan Interval = TimeSpan.FromMinutes(1);
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _sent = new(StringComparer.Ordinal);
+
+    /// <summary>Whether a notice for <paramref name="sessionId"/> may go out now; if so it counts as sent.</summary>
+    public bool TryClaim(string sessionId)
+    {
+        var now = time.GetUtcNow();
+        if (_sent.Count >= MaxSessions)
+        {
+            foreach (var entry in _sent)
+            {
+                if (now - entry.Value >= Interval)
+                {
+                    _sent.TryRemove(entry);
+                }
+            }
+        }
+
+        while (true)
+        {
+            if (_sent.TryGetValue(sessionId, out var last))
+            {
+                if (now - last < Interval)
+                {
+                    return false;
+                }
+
+                if (_sent.TryUpdate(sessionId, now, last))
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (_sent.Count >= MaxSessions)
+            {
+                // Full of recent sessions: tell the clients rather than stay silent.
+                return true;
+            }
+
+            if (_sent.TryAdd(sessionId, now))
+            {
+                return true;
+            }
+        }
+    }
 }

@@ -44,7 +44,11 @@ public sealed class StoredKey
     public static StoredKey Create(KeyUse use, string protectedPrivateKey, DateTimeOffset now, TimeSpan activationDelay) =>
         new(Guid.CreateVersion7(now), use, protectedPrivateKey, now, now + (activationDelay > TimeSpan.Zero ? activationDelay : TimeSpan.Zero));
 
+    /// <summary>Retires the key at <paramref name="now"/>, or later when given a later time; a key already retired keeps its time.</summary>
     public void Retire(DateTimeOffset now) => RetiredAt ??= now;
+
+    /// <summary>Whether the key is still in use at <paramref name="now"/>: not retired, or retiring later.</summary>
+    public bool IsLive(DateTimeOffset now) => RetiredAt is not { } retired || retired > now;
 
     public string KeyId => Id.ToString("N");
 }

@@ -22,7 +22,8 @@ public sealed class DiscoveryTests
         root.GetProperty("code_challenge_methods_supported").EnumerateArray().Select(value => value.GetString()).ShouldContain("S256");
         root.GetProperty("grant_types_supported").EnumerateArray().Select(value => value.GetString())
             .ShouldBe(["authorization_code", "refresh_token", "client_credentials", "urn:ietf:params:oauth:grant-type:device_code", "urn:ietf:params:oauth:grant-type:jwt-bearer", "urn:jeffops:grant-type:pat"], ignoreOrder: true);
-        root.GetProperty("pushed_authorization_request_endpoint").GetString().ShouldBe("https://localhost/connect/par");
+        root.TryGetProperty("pushed_authorization_request_endpoint", out _).ShouldBeFalse("no client here pushes its requests (D32)");
+        root.GetProperty("introspection_endpoint").GetString().ShouldBe("https://localhost/connect/introspect");
         root.GetProperty("device_authorization_endpoint").GetString().ShouldBe("https://localhost/connect/device");
     }
 
@@ -37,6 +38,22 @@ public sealed class DiscoveryTests
         var key = document.RootElement.GetProperty("keys").EnumerateArray().ShouldHaveSingleItem();
         key.GetProperty("kty").GetString().ShouldBe("RSA");
         key.TryGetProperty("d", out _).ShouldBeFalse("only public parameters are published");
+    }
+
+    [Theory]
+    [InlineData(".well-known/openid-configuration")]
+    [InlineData(".well-known/jwks")]
+    public async Task Discovery_and_the_key_set_may_be_cached_for_five_minutes(string path)
+    {
+        await using var server = await TokenServerHost.StartAsync();
+
+        using var response = await server.Client.GetAsync(new Uri(path, UriKind.Relative), TestContext.Current.CancellationToken);
+
+        response.StatusCode.ShouldBe(HttpStatusCode.OK);
+        response.Headers.CacheControl.ShouldNotBeNull();
+        response.Headers.CacheControl.Public.ShouldBeTrue();
+        response.Headers.CacheControl.NoStore.ShouldBeFalse();
+        response.Headers.CacheControl.MaxAge.ShouldBe(TimeSpan.FromMinutes(5));
     }
 }
 
@@ -81,6 +98,20 @@ public sealed class ClientCredentialsTests
 
 public sealed class AuthorizationCodeTests
 {
+    [Theory]
+    [InlineData(true, "true")]
+    [InlineData(false, "false")]
+    public async Task Tokens_say_whether_the_e_mail_address_was_verified(bool verified, string expected)
+    {
+        await using var server = await TokenServerHost.StartAsync();
+        var account = await server.CreateAccountAsync(emailVerified: verified);
+
+        var tokens = await server.SignInAsync(account.Id);
+        tokens.Claims("email").ShouldBe(["ada@example.com"]);
+        tokens.Claims("email_verified").ShouldBe([expected]);
+        (await server.RefreshAsync(tokens.RefreshToken!)).Claims("email_verified").ShouldBe([expected]);
+    }
+
     [Fact]
     public async Task Without_a_sign_in_the_user_is_sent_to_the_login_page_and_back()
     {

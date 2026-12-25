@@ -258,6 +258,7 @@ public sealed class MintImpersonationTokenHandler(
         {
             new(names.Subject, target.Id.ToString()),
             new(names.Email, target.Email),
+            new(JeffOps.Authentication.Application.Sessions.EmailVerifiedClaim.Type, JeffOps.Authentication.Application.Sessions.EmailVerifiedClaim.Value(target.EmailVerified), System.Security.Claims.ClaimValueTypes.Boolean),
             new(names.Actor, JsonSerializer.Serialize(new Dictionary<string, string> { ["sub"] = actorId.ToString() }), ActorTokens.JsonClaimValueType),
             new(names.ActorKind, grant.ActorKind.ToString()),
             new(names.DelegationGrant, grant.Id.ToString()),
@@ -427,6 +428,7 @@ public sealed class MintTenantSwitchTokenHandler(
         {
             new(names.Subject, actorId.ToString()),
             new(names.Email, account.Email),
+            new(JeffOps.Authentication.Application.Sessions.EmailVerifiedClaim.Type, JeffOps.Authentication.Application.Sessions.EmailVerifiedClaim.Value(account.EmailVerified), System.Security.Claims.ClaimValueTypes.Boolean),
             new(names.ActingTenant, target.ToString()),
         };
         if (!string.IsNullOrEmpty(account.DisplayName))

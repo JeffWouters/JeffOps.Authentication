@@ -72,7 +72,16 @@ public static class AuthenticationServiceCollectionExtensions
             .Bind(configuration.GetSection(TokenServerOptions.SectionName))
             .ValidateOnStart();
         services.AddSingleton<IValidateOptions<TokenServerOptions>, TokenServerOptionsValidator>();
-        services.AddOptions<SigningKeyOptions>().Bind(configuration.GetSection(SigningKeyOptions.SectionName));
+        services.AddOptions<SigningKeyOptions>().Bind(configuration.GetSection(SigningKeyOptions.SectionName))
+            // A replaced key must outlive every token it signed or encrypted (refresh tokens live as long as their session),
+            // and a new one must wait until every instance has checked at least once.
+            .Validate<IOptions<TokenServerOptions>>(
+                (keys, server) => keys.Overlap > server.Value.LongestSessionLifetime,
+                "SigningKeys:Overlap must be longer than the longest session lifetime: a refresh token encrypted with a retired key can't be read.")
+            .Validate(
+                keys => keys.CheckInterval > TimeSpan.Zero && keys.ActivationDelay > keys.CheckInterval,
+                "SigningKeys:ActivationDelay must be longer than SigningKeys:CheckInterval, so every instance loads a new key before it is used.")
+            .ValidateOnStart();
         services.AddOptions<Application.Federation.FederationOptions>().Bind(configuration.GetSection(Application.Federation.FederationOptions.SectionName));
 
         services.AddJeffOpsAuthenticationApplication();
@@ -95,6 +104,8 @@ public static class AuthenticationServiceCollectionExtensions
             .ValidateOnStart();
         services.AddOptions<Abstractions.RateLimiting.RateLimitOptions>().Bind(configuration.GetSection(Abstractions.RateLimiting.RateLimitOptions.SectionName));
         services.TryAddSingleton(provider => new Abstractions.RateLimiting.RequestRateLimiter(provider.GetService<TimeProvider>() ?? TimeProvider.System));
+        services.TryAddSingleton(provider => new RateLimitRefusals(
+            provider.GetService<TimeProvider>() ?? TimeProvider.System, provider.GetRequiredService<ILogger<RateLimitRefusals>>()));
         services.AddMemoryCache();
         services.AddAuthorization(); // The endpoints require it; idempotent when the host adds its own policies.
         services.TryAddEnumerable(ServiceDescriptor.Singleton<Microsoft.AspNetCore.Authorization.IAuthorizationHandler, AccountAudienceHandler>());
@@ -111,6 +122,8 @@ public static class AuthenticationServiceCollectionExtensions
         services.TryAddSingleton<ITokenKeyProvider>(provider => provider.GetRequiredService<DatabaseKeyStore>());
         // Migrations and seeding first: hosted services start in order, and the background loops below need the schema.
         services.AddHostedService<AuthenticationStartup>();
+        // After the schema is ready: builds the server's credentials once, so too many signing keys fail the start.
+        services.AddHostedService<ServerCredentialsCheck>();
         services.AddHostedService<KeyRotationService>();
         services.AddHostedService<StoreMaintenance>();
         services.AddHostedService<InactiveAccountMaintenance>();
@@ -141,6 +154,10 @@ public static class AuthenticationServiceCollectionExtensions
                     .AllowClientCredentialsFlow()
                     .AllowDeviceAuthorizationFlow();
 
+                // A device code is a phishing lure for as long as it lives: five minutes instead of OpenIddict's ten.
+                server.SetDeviceCodeLifetime(TimeSpan.FromMinutes(5))
+                    .SetUserCodeLifetime(TimeSpan.FromMinutes(5));
+
                 // PKCE with S256 only: plain (or a challenge without a method, which means plain) is refused (§16).
                 server.Configure(options =>
                 {
@@ -164,6 +181,34 @@ public static class AuthenticationServiceCollectionExtensions
                         return default;
                     })
                     .SetOrder(int.MinValue + 100_000));
+                // Discovery and the key set may be cached for five minutes (AUTHN-21): a new signing key is published an hour
+                // before it signs (Key Vault's ActivationDelay, the database's), so a cached key set never lacks the signer.
+                server.AddEventHandler<OpenIddictServerEvents.ApplyConfigurationResponseContext>(handler => handler
+                    .UseInlineHandler(context =>
+                    {
+                        Cacheable(context.Transaction, context.Response.Error);
+                        return default;
+                    })
+                    .SetOrder(OpenIddict.Server.AspNetCore.OpenIddictServerAspNetCoreHandlers.ProcessJsonResponse<OpenIddictServerEvents.ApplyConfigurationResponseContext>.Descriptor.Order - 1));
+                server.AddEventHandler<OpenIddictServerEvents.ApplyJsonWebKeySetResponseContext>(handler => handler
+                    .UseInlineHandler(context =>
+                    {
+                        Cacheable(context.Transaction, context.Response.Error);
+                        return default;
+                    })
+                    .SetOrder(OpenIddict.Server.AspNetCore.OpenIddictServerAspNetCoreHandlers.ProcessJsonResponse<OpenIddictServerEvents.ApplyJsonWebKeySetResponseContext>.Descriptor.Order - 1));
+
+                // A refresh token used again after the leeway: OpenIddict revokes its chain; the clients are told (AUTHN-10).
+                server.AddEventHandler<OpenIddictServerEvents.ValidateTokenContext>(handler => handler
+                    .UseInlineHandler(async context =>
+                    {
+                        if (context.Principal is { } principal
+                            && Microsoft.AspNetCore.OpenIddictServerAspNetCoreHelpers.GetHttpRequest(context.Transaction)?.HttpContext.RequestServices is { } requestServices)
+                        {
+                            await requestServices.GetRequiredService<RefreshTokenReuse>().CheckAsync(principal, context.CancellationToken).ConfigureAwait(false);
+                        }
+                    })
+                    .SetOrder(OpenIddictServerHandlers.Protection.ValidateTokenEntry.Descriptor.Order - 1));
                 server.AddEventHandler<OpenIddictServerEvents.GenerateTokenContext>(handler => handler
                     .UseInlineHandler(context =>
                     {
@@ -193,7 +238,10 @@ public static class AuthenticationServiceCollectionExtensions
 
                 BoundAccessTokens.Register(server);
                 PushedAuthorizationDpop.Register(server);
+                PushedAuthorizationLimits.Register(server);
                 ProtocolRateLimits.Register(server);
+                ProtocolRateLimits.RegisterAuthenticatedClients(server);
+                ProtocolRateLimits.RegisterStoringBudgets(server);
                 ClientAssertionReplay.Register(server);
                 server.UseAspNetCore()
                     .EnableAuthorizationEndpointPassthrough()
@@ -217,9 +265,12 @@ public static class AuthenticationServiceCollectionExtensions
             .Configure<IOptions<TokenServerOptions>, IEnumerable<ExtensionGrantRegistration>>((server, tokenServer, extensions) =>
             {
                 ApplyOptions(server, tokenServer.Value);
-                foreach (var extension in extensions)
+                foreach (var grantType in extensions.Select(extension => tokenServer.Value.ExtensionGrantType(extension.Name)))
                 {
-                    server.GrantTypes.Add(tokenServer.Value.ExtensionGrantType(extension.Name));
+                    if (tokenServer.Value.Features.JwtBearer || grantType != Application.Features.Grants.WorkloadIdentity.WorkloadIdentityGrantHandler.GrantType)
+                    {
+                        server.GrantTypes.Add(grantType);
+                    }
                 }
             });
         services.AddOptions<OpenIddict.Server.AspNetCore.OpenIddictServerAspNetCoreOptions>()
@@ -229,6 +280,11 @@ public static class AuthenticationServiceCollectionExtensions
         services.AddSingleton<IOptionsChangeTokenSource<OpenIddict.Validation.OpenIddictValidationOptions>, KeysChangeTokenSource<OpenIddict.Validation.OpenIddictValidationOptions>>();
 
         services.AddHttpClient(BackchannelLogoutNotifier.HttpClientName);
+        services.TryAddSingleton<BackchannelLogoutSender>();
+        services.AddHostedService(provider => provider.GetRequiredService<BackchannelLogoutSender>());
+        services.TryAddScoped<RefreshTokenReuse>();
+        services.TryAddSingleton(provider => new ReuseNotices(provider.GetService<TimeProvider>() ?? TimeProvider.System));
+        services.TryAddSingleton<Application.Federation.ILoginFormTargets, ConfiguredLoginFormTargets>();
         services.AddHttpClient(ExternalTokenValidator.HttpClientName);
         services.TryAddSingleton<Application.Features.Grants.WorkloadIdentity.IExternalTokenValidator, ExternalTokenValidator>();
         services.AddDomainEventHandler<BackchannelLogoutNotifier>();
@@ -239,6 +295,16 @@ public static class AuthenticationServiceCollectionExtensions
         services.TryAddScoped<ISessionLogoutNotifier, BackchannelLogoutNotifier>();
 
         return new AuthenticationBuilder(services, configuration);
+    }
+
+    /// <summary>A successful discovery or key-set answer may be cached by anyone for five minutes.</summary>
+    private static void Cacheable(OpenIddictServerTransaction transaction, string? error)
+    {
+        if (error is null && Microsoft.AspNetCore.OpenIddictServerAspNetCoreHelpers.GetHttpRequest(transaction)?.HttpContext.Response is { } response)
+        {
+            response.Headers.CacheControl = "public, max-age=300";
+            response.Headers.Pragma = Microsoft.Extensions.Primitives.StringValues.Empty;
+        }
     }
 
     internal static void ApplyOptions(OpenIddictServerOptions server, TokenServerOptions options)
@@ -252,7 +318,30 @@ public static class AuthenticationServiceCollectionExtensions
         server.RefreshTokenLifetime = options.SessionLifetime;
         server.DisableSlidingRefreshTokenExpiration = true;
         server.RefreshTokenReuseLeeway = options.RefreshTokenReuseLeeway;
-        server.GrantTypes.Add(options.PatGrantType);
+
+        // A pushed request is stored, by anyone who names a client that may push: it lives as long as a sign-in takes (D32).
+        server.RequestTokenLifetime = options.Par.RequestLifetime;
+
+        // What a deployment switched off isn't served or advertised (D33). PAR is served only while some client may push.
+        if (!options.Clients.Any(client => client.PushesAuthorization))
+        {
+            server.PushedAuthorizationEndpointUris.Clear();
+        }
+
+        if (!options.Features.Introspection)
+        {
+            server.IntrospectionEndpointUris.Clear();
+        }
+
+        if (!options.Features.ClientCredentials)
+        {
+            server.GrantTypes.Remove(GrantTypes.ClientCredentials);
+        }
+
+        if (options.Features.PersonalAccessTokens)
+        {
+            server.GrantTypes.Add(options.PatGrantType);
+        }
 
         foreach (var scope in options.ApiScopes.Keys)
         {
@@ -295,6 +384,38 @@ public static class AuthenticationServiceCollectionExtensions
                 failures.Add("PruneAfter and PruneInterval can't be negative (a zero PruneInterval disables pruning).");
             }
 
+            if (options.ShortLivedRetention < TimeSpan.Zero || options.ShortLivedRetention > TimeSpan.FromHours(1))
+            {
+                failures.Add("ShortLivedRetention must be between zero and 1 hour.");
+            }
+
+            if (options.Par.MaxStateLength is < 64 or > 4096)
+            {
+                failures.Add("Par:MaxStateLength must be between 64 and 4096.");
+            }
+
+            if (options.Par.MaxParametersBytes is < 1024 or > 65536)
+            {
+                failures.Add("Par:MaxParametersBytes must be between 1024 and 65536.");
+            }
+
+            if (options.Par.RequestLifetime < TimeSpan.FromMinutes(1) || options.Par.RequestLifetime > TimeSpan.FromMinutes(15))
+            {
+                failures.Add("Par:RequestLifetime must be between 1 and 15 minutes.");
+            }
+
+            // A grant switched off (Features) can't be one a client relies on: the client would fail at every request.
+            var switchedOff = new (bool On, string GrantType, string Feature)[]
+            {
+                (options.Features.ClientCredentials, OpenIddict.Abstractions.OpenIddictConstants.GrantTypes.ClientCredentials, nameof(TokenServerFeatures.ClientCredentials)),
+                (options.Features.JwtBearer, Application.Features.Grants.WorkloadIdentity.WorkloadIdentityGrantHandler.GrantType, nameof(TokenServerFeatures.JwtBearer)),
+                (options.Features.PersonalAccessTokens, options.PatGrantType, nameof(TokenServerFeatures.PersonalAccessTokens)),
+            };
+            failures.AddRange(options.Clients
+                .SelectMany(client => switchedOff
+                    .Where(feature => !feature.On && client.GrantTypes.Any(grant => string.Equals(grant.Trim(), feature.GrantType, StringComparison.Ordinal)))
+                    .Select(feature => $"Client '{client.ClientId}' has the grant '{feature.GrantType}', which is switched off (Features:{feature.Feature}).")));
+
             if (options.Mfa.StepUpMaxAge < TimeSpan.Zero)
             {
                 failures.Add("Mfa:StepUpMaxAge can't be negative (zero lets one multi-factor sign-in cover the whole session).");
@@ -323,6 +444,11 @@ public static class AuthenticationServiceCollectionExtensions
             failures.AddRange(options.Clients
                 .Where(client => client.SkipLoginPage && !(client.Providers is [var only] && only != Application.Federation.ClientProviders.Local))
                 .Select(client => $"Client '{client.ClientId}' can skip the login page (SkipLoginPage) only with exactly one provider that isn't '{Application.Federation.ClientProviders.Local}'."));
+
+            // The rate limits count longer names as an unknown client (ProtocolRateLimits).
+            failures.AddRange(options.Clients
+                .Where(client => client.ClientId is { Length: > Server.ProtocolRateLimits.MaxClientIdLength })
+                .Select(client => $"Client ids can be at most {Server.ProtocolRateLimits.MaxClientIdLength} characters."));
 
             failures.AddRange(options.Clients
                 .GroupBy(client => client.ClientId, StringComparer.Ordinal)

@@ -20,6 +20,10 @@
             @if (Client is not null)
             {
                 <p>Allow <strong>@Client</strong> to use your account? Only continue if you started this on your own device.</p>
+                @if (RequestedAt is { } requested)
+                {
+                    <p>The device asked at <time datetime="@requested.UtcDateTime.ToString("O")">@requested.UtcDateTime.ToString("HH:mm") UTC</time>.</p>
+                }
             }
             <button type="submit" name="decision" value="approve">Allow</button>
             <button type="submit" name="decision" value="deny">Deny</button>

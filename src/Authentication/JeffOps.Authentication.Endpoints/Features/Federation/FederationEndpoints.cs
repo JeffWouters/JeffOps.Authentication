@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OpenIddict.Abstractions;
@@ -44,6 +45,12 @@ internal static partial class FederationEndpoints
         IOptions<TokenServerOptions> tokenServer,
         HttpContext context)
     {
+        // The email becomes the provider's login hint, kept with the sign-in's state.
+        if (!Abstractions.Http.SignInInputLimits.Allows(returnUrl, email))
+        {
+            return TooLong();
+        }
+
         var local = LocalOrRoot(returnUrl);
         var client = ClientProviders.ForReturnUrl(tokenServer.Value, local);
         var known = mappers.SelectMany(mapper => mapper.Providers).Select(provider => provider.Name)
@@ -64,6 +71,12 @@ internal static partial class FederationEndpoints
         TimeProvider time,
         HttpContext context)
     {
+        // The return URL and login hint are kept with the sign-in's state until it completes: bounded, for anyone may start one.
+        if (!Abstractions.Http.SignInInputLimits.Allows(returnUrl, login_hint))
+        {
+            return TooLong();
+        }
+
         // Providers tenants registered aren't listed; their own sign-in endpoint checks they exist and may still be used.
         if (!mappers.SelectMany(mapper => mapper.Providers).Any(known => string.Equals(known.Name, provider, StringComparison.Ordinal))
             && !(TenantProviderNames.IsTenantProvider(provider) && challenges.Any(challenge => challenge.Handles(provider))))
@@ -122,7 +135,33 @@ internal static partial class FederationEndpoints
             }
         }
 
+        // Anyone may start one, and each costs a round trip to the provider: bounded per address (D34). Nothing is stored for
+        // it, so there is no budget across addresses for a few callers to use up. Tenant providers keep their state in a cookie.
+        if (UpstreamLimited(context, LocalOrRoot(returnUrl)) is { } limited)
+        {
+            return limited;
+        }
+
         return Results.Challenge(properties, [OpenIddictClientAspNetCoreDefaults.AuthenticationScheme]);
+    }
+
+    private static IResult? UpstreamLimited(HttpContext context, string returnUrl)
+    {
+        var options = context.RequestServices.GetService<IOptions<Abstractions.RateLimiting.RateLimitOptions>>()?.Value;
+        if (options is not { Enabled: true } || context.RequestServices.GetService<Abstractions.RateLimiting.RequestRateLimiter>() is not { } limiter)
+        {
+            return null;
+        }
+
+        var address = Abstractions.RateLimiting.ClientAddressPartition.Key(context.Connection.RemoteIpAddress, ipv6Prefix: 48);
+        if (limiter.TryAcquire(options.UpstreamSignInsPerAddress, Abstractions.RateLimiting.RateLimitPartitions.For("upstream-signin-address", address), out var wait))
+        {
+            return null;
+        }
+
+        // A person, not a program, is at the other end: back to the login page, which says to try again shortly.
+        context.Response.Headers.RetryAfter = Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return BackToLogin(returnUrl, "busy");
     }
 
     private static async Task<bool> IsEntraAsync(HttpContext context, string provider)
@@ -251,6 +290,11 @@ internal static partial class FederationEndpoints
 
     [LoggerMessage(EventId = 8834, Level = LogLevel.Warning, Message = "Provider {Provider} returned no refresh token, so its sessions can't be checked again; the sign-in was refused. Grant this server offline_access at the provider.")]
     private static partial void LogNoRefreshToken(ILogger logger, string provider);
+
+    internal static IResult TooLong() => TypedResults.Problem(
+        statusCode: StatusCodes.Status400BadRequest,
+        title: "The return URL or login hint is too long.",
+        detail: $"A return URL can be at most {Abstractions.Http.SignInInputLimits.MaxReturnUrlLength} characters, a login hint {Abstractions.Http.SignInInputLimits.MaxLoginHintLength}.");
 
     private static IResult BackToLogin(string returnUrl, string error) =>
         Results.Redirect($"{LoginPath}?returnUrl={Uri.EscapeDataString(returnUrl)}&error={Uri.EscapeDataString(error)}");

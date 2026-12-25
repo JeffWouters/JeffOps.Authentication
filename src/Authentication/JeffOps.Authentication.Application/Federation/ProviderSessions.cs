@@ -16,9 +16,23 @@ public interface IProviderSessionChecks
 
     /// <summary>
     /// Whether the provider still accepts the session, asking it when the last check is older than the provider's interval.
-    /// True for sessions that aren't checked, and while the provider can't be reached: an outage isn't a verdict.
+    /// Stands for sessions that aren't checked, and while the provider can't be reached: an outage isn't a verdict. Also the
+    /// provider's latest values of <paramref name="claimTypes"/>, from the ID token of the last check that returned one
+    /// (AUTHN-5): roles and groups the provider withdrew since the sign-in leave the session's tokens at that check.
     /// </summary>
-    Task<bool> StandsAsync(string sessionId, CancellationToken cancellationToken);
+    Task<ProviderSessionCheck> CheckAsync(string sessionId, IReadOnlyCollection<string> claimTypes, CancellationToken cancellationToken);
+}
+
+/// <summary>A provider's answer about a session.</summary>
+/// <param name="Stands">False when the provider refused the session.</param>
+/// <param name="Claims">
+/// The provider's latest values of the checked claim types (an empty list: it no longer reports that claim); null when no
+/// check has returned them yet, so the sign-in's values stand.
+/// </param>
+public sealed record ProviderSessionCheck(bool Stands, IReadOnlyDictionary<string, IReadOnlyList<string>>? Claims = null)
+{
+    /// <summary>A session that isn't checked, or not yet: it stands, with the sign-in's values.</summary>
+    public static readonly ProviderSessionCheck Unchecked = new(true);
 }
 
 /// <summary>Ends a session its provider no longer accepts, as signing out would: its tokens stop working and clients are told.</summary>
@@ -27,14 +41,25 @@ public sealed class ProviderSessionGuard(
     IEndedSessions endedSessions,
     ISessionLogoutNotifier notifier,
     IAuditSink audit,
+    Microsoft.Extensions.Options.IOptions<TokenServerOptions> options,
+    JeffOps.Authentication.Abstractions.Claims.ClaimNames names,
     TimeProvider time)
 {
-    /// <summary>False when the provider of <paramref name="sessionId"/> refused it; the session has then been ended.</summary>
-    public async Task<bool> StandsAsync(Guid accountId, string? sessionId, CancellationToken cancellationToken)
+    /// <summary>
+    /// Not standing when the provider of <paramref name="sessionId"/> refused it; the session has then been ended. Standing,
+    /// with the provider's latest values of the claims clients take from it (<see cref="UpstreamIdentity.Refreshed"/>).
+    /// </summary>
+    public async Task<ProviderSessionCheck> CheckAsync(Guid accountId, string? sessionId, CancellationToken cancellationToken)
     {
-        if (sessionId is null || await checks.StandsAsync(sessionId, cancellationToken).ConfigureAwait(false))
+        if (sessionId is null)
         {
-            return true;
+            return ProviderSessionCheck.Unchecked;
+        }
+
+        var check = await checks.CheckAsync(sessionId, UpstreamIdentity.RefreshableTypes(options.Value, names), cancellationToken).ConfigureAwait(false);
+        if (check.Stands)
+        {
+            return check;
         }
 
         var now = time.GetUtcNow();
@@ -43,8 +68,10 @@ public sealed class ProviderSessionGuard(
         {
             OccurredAt = now,
             Details = new Dictionary<string, string?> { ["session"] = sessionId },
-        }, cancellationToken).ConfigureAwait(false);
-        await notifier.SessionEndedAsync(accountId, sessionId, cancellationToken).ConfigureAwait(false);
-        return false;
+        }, CancellationToken.None).ConfigureAwait(false);
+
+        // The session has ended: an aborted request mustn't lose its audit entry or the clients' logout.
+        await notifier.SessionEndedAsync(accountId, sessionId, CancellationToken.None).ConfigureAwait(false);
+        return check;
     }
 }

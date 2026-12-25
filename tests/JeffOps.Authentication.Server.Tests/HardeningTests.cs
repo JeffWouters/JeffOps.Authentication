@@ -206,22 +206,52 @@ public sealed partial class HardeningTests
         var deviceCode = started.GetProperty("device_code").GetString()!;
         var userCode = started.GetProperty("user_code").GetString()!;
 
-        // Signed in on the phone some other way than through "corp".
+        // Signed in on the phone some other way than through "corp": the confirmation never shows, the page says what to do.
         using var phone = new Browser(host);
         var signIn = $"{account.Id}|pwd,mfa|{host.Time.GetUtcNow().ToUnixTimeSeconds()}";
         var verify = await SendAsync(phone, HttpMethod.Get, $"connect/verify?user_code={Uri.EscapeDataString(userCode)}", signIn);
-        var page = await (await SendAsync(phone, HttpMethod.Get, verify.Headers.Location!.OriginalString, signIn)).Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
-        var approve = await SendAsync(phone, HttpMethod.Post, "connect/verify", signIn, new FormUrlEncodedContent(new Dictionary<string, string>
+        verify.Headers.Location!.OriginalString.ShouldContain("error=provider_not_allowed");
+        verify.Headers.Location.OriginalString.ShouldNotContain("consent=");
+        (await host.TokenAsync(new() { ["grant_type"] = "urn:ietf:params:oauth:grant-type:device_code", ["device_code"] = deviceCode, ["client_id"] = DeviceClient }))
+            .Error.ShouldBe("authorization_pending");
+    }
+
+    [Fact]
+    public async Task A_device_code_is_approved_only_by_a_sign_in_after_it_was_asked_for()
+    {
+        await using var host = await StartAsync();
+        var account = await host.CreateAccountAsync();
+        var started = await PostFormAsync(host, "connect/device", new() { ["client_id"] = DeviceClient, ["scope"] = "openid api" });
+        started.GetProperty("expires_in").GetInt32().ShouldBeInRange(295, 300, "a device code lives five minutes");
+        var deviceCode = started.GetProperty("device_code").GetString()!;
+        var userCode = started.GetProperty("user_code").GetString()!;
+
+        // Signed in on the phone an hour before the device asked: the page shows when the device asked, approving asks for a new sign-in.
+        using var phone = new Browser(host);
+        var earlier = $"{account.Id}|pwd,mfa|{host.Time.GetUtcNow().AddHours(-1).ToUnixTimeSeconds()}";
+        var verify = await SendAsync(phone, HttpMethod.Get, $"connect/verify?user_code={Uri.EscapeDataString(userCode)}", earlier);
+        var page = await (await SendAsync(phone, HttpMethod.Get, verify.Headers.Location!.OriginalString, earlier)).Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        page.ShouldContain($"The device asked at <time datetime=\"{host.Time.GetUtcNow().UtcDateTime.ToString("O")[..19]}");
+        FormUrlEncodedContent Approve() => new(new Dictionary<string, string>
         {
             ["__RequestVerificationToken"] = AntiforgeryToken().Match(page).Groups[1].Value,
             ["user_code"] = userCode,
             ["consent"] = System.Net.WebUtility.HtmlDecode(ConsentField().Match(page).Groups[1].Value),
             ["decision"] = "approve",
-        }));
+        });
 
-        approve.Headers.Location!.OriginalString.ShouldContain("error=provider_not_allowed");
+        var stale = await SendAsync(phone, HttpMethod.Post, "connect/verify", earlier, Approve());
+        stale.Headers.Location!.OriginalString.ShouldStartWith("/login?returnUrl=");
+        var returnUrl = Uri.UnescapeDataString(stale.Headers.Location.OriginalString["/login?returnUrl=".Length..]);
+        returnUrl.ShouldStartWith($"/connect/verify?user_code={Uri.EscapeDataString(userCode)}");
+        returnUrl.ShouldContain("jeffops_signed_in_after=", customMessage: "providers are asked to authenticate the user again");
         (await host.TokenAsync(new() { ["grant_type"] = "urn:ietf:params:oauth:grant-type:device_code", ["device_code"] = deviceCode, ["client_id"] = DeviceClient }))
             .Error.ShouldBe("authorization_pending");
+
+        // Signed in again just now: approved.
+        var fresh = $"{account.Id}|pwd,mfa|{host.Time.GetUtcNow().ToUnixTimeSeconds()}";
+        var approve = await SendAsync(phone, HttpMethod.Post, "connect/verify", fresh, Approve());
+        approve.Headers.Location!.OriginalString.ShouldContain("result=approved");
     }
 
     [Fact]

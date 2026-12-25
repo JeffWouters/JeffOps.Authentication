@@ -1,6 +1,8 @@
 using JeffOps.Authentication.Application;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OpenIddict.Abstractions;
 using static OpenIddict.Abstractions.OpenIddictConstants;
@@ -12,21 +14,88 @@ namespace JeffOps.Authentication.Infrastructure.Server;
 /// (docs/DESIGN.md §7.7). Clients follow configuration exactly: a grant removed from configuration is removed from the
 /// client, and a client removed from configuration is deleted, with its authorizations and tokens.
 /// </summary>
-internal sealed class AuthenticationStartup(IServiceProvider services, IOptions<TokenServerOptions> options, IHostEnvironment environment) : IHostedService
+internal sealed partial class AuthenticationStartup(IServiceProvider services, IOptions<TokenServerOptions> options, IHostEnvironment environment, ILogger<AuthenticationStartup> logger) : IHostedService
 {
+    /// <summary>
+    /// Personal access tokens switched off while some are stored: they stop working. One Warning with the count (D33). The
+    /// other switched-off grants have no stored data: clients come from configuration, and one with a switched-off grant
+    /// fails startup.
+    /// </summary>
+    private async Task WarnOfStoredPatsAsync(IServiceProvider provider, CancellationToken cancellationToken)
+    {
+        if (options.Value.Features.PersonalAccessTokens)
+        {
+            return;
+        }
+
+        try
+        {
+            var count = await provider.GetRequiredService<Persistence.AuthenticationDbContext>().PersonalAccessTokens.CountAsync(cancellationToken).ConfigureAwait(false);
+            if (count > 0)
+            {
+                LogFeatureOffWithData(logger, nameof(TokenServerFeatures.PersonalAccessTokens), count);
+            }
+        }
+#pragma warning disable CA1031 // A check that can't count must not stop startup: it only informs.
+        catch (Exception exception) when (exception is not OperationCanceledException)
+#pragma warning restore CA1031
+        {
+            LogCheckFailed(logger, exception);
+        }
+    }
+
+    [LoggerMessage(EventId = 8806, Level = LogLevel.Warning, Message = "feature_off_with_data feature={Feature} rows={Rows}")]
+    private static partial void LogFeatureOffWithData(ILogger logger, string feature, int rows);
+
+    [LoggerMessage(EventId = 8807, Level = LogLevel.Warning, Message = "Counting the data of switched-off features failed.")]
+    private static partial void LogCheckFailed(ILogger logger, Exception exception);
+
     private const int MinimumSecretLength = 32;
 
     /// <summary>Words that mark a secret copied from a sample or development configuration (such as the reference host's).</summary>
     private static readonly string[] PlaceholderMarkers = ["development", "replace", "changeme", "change-me", "placeholder", "example"];
 
+    /// <summary>How often seeding is tried when another replica seeds the same rows at the same moment.</summary>
+    internal const int SeedAttempts = 5;
+
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        await using var scope = services.CreateAsyncScope();
-        foreach (var initializer in scope.ServiceProvider.GetServices<IAuthenticationDatabaseInitializer>())
+        await using (var scope = services.CreateAsyncScope())
         {
-            await initializer.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var initializer in scope.ServiceProvider.GetServices<IAuthenticationDatabaseInitializer>())
+            {
+                await initializer.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
+        // Replicas starting together seed the same scopes and clients: the one that loses a write (OpenIddict's concurrency
+        // check, its "already exists" validation, or a unique index on a row the other created) reads again and seeds on what
+        // the other wrote (AUTHN-13). A real configuration error fails the same way each time: the last attempt throws it.
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await SeedAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception exception) when (attempt < SeedAttempts && IsConcurrentWrite(exception) && !cancellationToken.IsCancellationRequested)
+            {
+                LogSeedConflict(logger, attempt);
+                await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt + System.Security.Cryptography.RandomNumberGenerator.GetInt32(100)), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    internal static bool IsConcurrentWrite(Exception exception) =>
+        exception is OpenIddictExceptions.ConcurrencyException or OpenIddictExceptions.ValidationException or DbUpdateException
+        || (exception.InnerException is { } inner && IsConcurrentWrite(inner));
+
+    [LoggerMessage(EventId = 8808, Level = LogLevel.Information, Message = "Another instance seeded scopes or clients at the same moment (attempt {Attempt}); seeding again.")]
+    private static partial void LogSeedConflict(ILogger logger, int attempt);
+
+    private async Task SeedAsync(CancellationToken cancellationToken)
+    {
+        await using var scope = services.CreateAsyncScope();
         await SeedScopesAsync(scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>(), cancellationToken).ConfigureAwait(false);
 
         var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
@@ -36,6 +105,7 @@ internal sealed class AuthenticationStartup(IServiceProvider services, IOptions<
         }
 
         await RemoveUnconfiguredClientsAsync(applications, cancellationToken).ConfigureAwait(false);
+        await WarnOfStoredPatsAsync(scope.ServiceProvider, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -180,9 +250,9 @@ internal sealed class AuthenticationStartup(IServiceProvider services, IOptions<
             permissions.Add(Permissions.Endpoints.DeviceAuthorization);
         }
 
-        if (grants.Contains(GrantTypes.AuthorizationCode))
+        // Pushing requests (PAR) is opt-in: a pushed request is stored until it expires, so only clients that push may (D32).
+        if (client.PushesAuthorization)
         {
-            // Every code-flow client may push its requests (PAR); some must.
             permissions.Add(Permissions.Endpoints.PushedAuthorization);
             if (client.RequirePushedAuthorization)
             {

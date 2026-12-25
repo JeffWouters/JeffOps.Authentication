@@ -432,6 +432,45 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_sign_out_link_opened_from_outside_a_web_page_asks_first()
+    {
+        // Sec-Fetch-Site: none is the address bar, a bookmark, or a link opened from a mail program (review AUTHN-R5).
+        var host = await StartAsync();
+        await RegisterVerifiedAsync(host, "ada@example.com");
+        using var browser = new Browser(host);
+        await LoginAsync(browser, "ada@example.com", Password);
+        var tokens = await AuthorizeAsync(host, browser, "openid offline_access");
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "connect/endsession");
+        request.Headers.Add("Sec-Fetch-Site", "none");
+        (await browser.SendAsync(request)).Headers.Location!.OriginalString.ShouldStartWith("/account/logout");
+        (await host.RefreshAsync(tokens.RefreshToken!)).Status.ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task A_logout_hint_never_skips_the_confirmation_but_this_session_s_ID_token_does()
+    {
+        // Every access token carries the sid and the client_id, so a logout_hint proves nothing; the ID token does.
+        var host = await StartAsync();
+        await RegisterVerifiedAsync(host, "ada@example.com");
+        using var browser = new Browser(host);
+        await LoginAsync(browser, "ada@example.com", Password);
+        var tokens = await AuthorizeAsync(host, browser, "openid offline_access");
+        var sid = new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(tokens.IdToken!).GetClaim("sid").Value;
+
+        HttpRequestMessage SignOut(Dictionary<string, string> form) => new(HttpMethod.Post, "connect/endsession") { Content = new FormUrlEncodedContent(form) };
+
+        var hinted = await browser.SendAsync(SignOut(new() { ["client_id"] = TokenServerHost.BffClient, ["logout_hint"] = sid }));
+        hinted.Headers.Location!.OriginalString.ShouldStartWith("/account/logout", customMessage: "the session's own sid from its own client still asks");
+        var refreshed = await host.RefreshAsync(tokens.RefreshToken!);
+        refreshed.Status.ShouldBe(HttpStatusCode.OK, "nobody was signed out");
+
+        var signedOut = await browser.SendAsync(SignOut(new() { ["client_id"] = TokenServerHost.BffClient, ["id_token_hint"] = tokens.IdToken! }));
+        signedOut.Headers.Location!.OriginalString.ShouldNotStartWith("/account/logout");
+        (await host.RefreshAsync(refreshed.Body.GetProperty("refresh_token").GetString()!)).Error.ShouldBe("invalid_grant");
+    }
+
+    [Fact]
     public async Task Sign_in_attempts_for_one_account_are_rate_limited()
     {
         var host = await StartAsync(new() { ["JeffOps:RateLimiting:SignInPerAccount:PermitLimit"] = "3" });

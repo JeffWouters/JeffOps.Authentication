@@ -26,8 +26,10 @@ public sealed class EndSessionHandler(IEndedSessions endedSessions, ISessionLogo
             ActorId = command.AccountId,
             OccurredAt = now,
             Details = new Dictionary<string, string?> { ["session"] = command.SessionId },
-        }, cancellationToken).ConfigureAwait(false);
-        await notifier.SessionEndedAsync(command.AccountId, command.SessionId, cancellationToken).ConfigureAwait(false);
+        }, CancellationToken.None).ConfigureAwait(false);
+
+        // The session has ended: an aborted request mustn't lose its audit entry or the clients' logout.
+        await notifier.SessionEndedAsync(command.AccountId, command.SessionId, CancellationToken.None).ConfigureAwait(false);
         return Result.Success();
     }
 }

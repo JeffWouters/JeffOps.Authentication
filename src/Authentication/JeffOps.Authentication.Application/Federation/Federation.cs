@@ -35,6 +35,13 @@ public sealed record ExternalProviderInfo(string Name, string DisplayName)
     /// null: never, the session lasts its lifetime.
     /// </summary>
     public TimeSpan? SessionCheckInterval { get; init; }
+
+    /// <summary>
+    /// The claims this provider puts in every ID token, also the one a refresh returns: a session check takes their latest
+    /// values from it, and one the provider no longer reports is gone from the session's tokens (AUTHN-5). Claims a provider
+    /// only gives at sign-in (from its userinfo endpoint) aren't listed: a refresh would lose them.
+    /// </summary>
+    public IReadOnlyCollection<string> IdentityTokenClaims { get; init; } = [];
 }
 
 /// <summary>
@@ -206,6 +213,13 @@ public sealed class FederationOptions
     /// accidentally let every Microsoft or Google account in.
     /// </summary>
     public bool? OpenRegistration { get; set; }
+
+    /// <summary>
+    /// Origins the sign-in pages' forms may also end up at, per provider name: where a provider's sign-in goes through another
+    /// host than its issuer (a custom domain, a regional login host). Only https origins of configured providers count.
+    /// Default: none; the sign-in pages allow this server, the providers' issuers and the clients' redirect URIs (AUTHN-21).
+    /// </summary>
+    public IDictionary<string, IList<string>> FormActionOrigins { get; } = new Dictionary<string, IList<string>>(StringComparer.Ordinal);
 
     /// <summary>
     /// Whether the email-domain policy admits <paramref name="email"/>: with <see cref="AllowedEmailDomains"/>, only a verified

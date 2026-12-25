@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using JeffOps.Authentication.Abstractions.Contracts;
 using JeffOps.Authentication.Infrastructure.Keys;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace JeffOps.Authentication.Server.Tests;
@@ -273,6 +274,15 @@ public sealed class StartupTests
         exception.Message.ShouldContain(TokenServerHost.ServiceClient);
     }
 
+    [Theory]
+    [InlineData("JeffOps:TokenServer:SigningKeys:Overlap", "04:00:00", "Overlap")]
+    [InlineData("JeffOps:TokenServer:SigningKeys:ActivationDelay", "00:30:00", "ActivationDelay")]
+    public async Task Key_timings_that_would_lose_tokens_fail_startup(string setting, string value, string named)
+    {
+        var exception = await Should.ThrowAsync<Microsoft.Extensions.Options.OptionsValidationException>(() => TokenServerHost.StartAsync(new() { [setting] = value }));
+        exception.Message.ShouldContain(named);
+    }
+
     [Fact]
     public async Task The_account_scope_and_audience_are_reserved() =>
         await Should.ThrowAsync<Microsoft.Extensions.Options.OptionsValidationException>(() => TokenServerHost.StartAsync(new()
@@ -313,6 +323,33 @@ public sealed class StartupTests
             })));
 
         exception.Message.ShouldContain("key ring");
+    }
+
+    [Fact]
+    public async Task Instances_seeding_the_same_clients_together_all_start()
+    {
+        await using var server = await TokenServerHost.StartAsync();
+        int configured;
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            // Scopes and clients gone, as on a first start: every instance creates them at once.
+            var db = scope.ServiceProvider.GetRequiredService<JeffOps.Authentication.Infrastructure.Persistence.AuthenticationDbContext>();
+            configured = await db.Set<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreApplication>().CountAsync(TestContext.Current.CancellationToken);
+            await db.Set<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreToken>().ExecuteDeleteAsync(TestContext.Current.CancellationToken);
+            await db.Set<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreAuthorization>().ExecuteDeleteAsync(TestContext.Current.CancellationToken);
+            await db.Set<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreApplication>().ExecuteDeleteAsync(TestContext.Current.CancellationToken);
+            await db.Set<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreScope>().ExecuteDeleteAsync(TestContext.Current.CancellationToken);
+        }
+
+        var instances = Enumerable.Range(0, 4)
+            .Select(_ => ActivatorUtilities.CreateInstance<JeffOps.Authentication.Infrastructure.Server.AuthenticationStartup>(server.Services))
+            .ToList();
+        await Task.WhenAll(instances.Select(instance => Task.Run(() => instance.StartAsync(TestContext.Current.CancellationToken), TestContext.Current.CancellationToken)));
+
+        await using var check = server.Services.CreateAsyncScope();
+        (await check.ServiceProvider.GetRequiredService<JeffOps.Authentication.Infrastructure.Persistence.AuthenticationDbContext>()
+            .Set<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreApplication>().CountAsync(TestContext.Current.CancellationToken))
+            .ShouldBe(configured, "one row per configured client, not one per instance");
     }
 
     [Fact]

@@ -51,6 +51,13 @@ internal static class ProtocolEndpoints
             ?? throw new InvalidOperationException("The OpenID Connect request cannot be retrieved.");
         var signInScheme = options.Value.SignInScheme;
 
+        // A sign-in started from here keeps this request (as its return URL) and the login hint until it completes: bounded,
+        // as at signin/{provider} (D32).
+        if (!Abstractions.Http.SignInInputLimits.Allows(null, request.LoginHint))
+        {
+            return Forbid(Errors.InvalidRequest, $"The login_hint parameter can't be longer than {Abstractions.Http.SignInInputLimits.MaxLoginHintLength} characters.");
+        }
+
         var signedIn = await context.AuthenticateAsync(signInScheme).ConfigureAwait(false);
         var signedInAt = SignInPrincipal.SignedInAt(signedIn.Principal, names);
         var now = time.GetUtcNow();
@@ -97,6 +104,11 @@ internal static class ProtocolEndpoints
                     if (provider is not null && !context.RequestServices.GetServices<IExternalProviderChallenge>().Any(challenge => challenge.Handles(provider)))
                     {
                         var silent = ReturnUrl(SilentSignIn.Parameter, SilentSignIn.Value);
+                        if (!Abstractions.Http.SignInInputLimits.Allows(silent, null))
+                        {
+                            return Forbid(Errors.InvalidRequest, "The request is too long to return to after signing in.");
+                        }
+
                         var loginHint = string.IsNullOrEmpty(request.LoginHint) ? string.Empty : $"&login_hint={Uri.EscapeDataString(request.LoginHint)}";
                         return Results.Redirect($"/signin/{Uri.EscapeDataString(provider)}?returnUrl={Uri.EscapeDataString(silent)}{loginHint}");
                     }
@@ -129,6 +141,11 @@ internal static class ProtocolEndpoints
             }
 
             var returnUrl = context.Request.PathBase + context.Request.Path + QueryString.Create(parameters);
+            if (!Abstractions.Http.SignInInputLimits.Allows(returnUrl, null))
+            {
+                return Forbid(Errors.InvalidRequest, "The request is too long to return to after signing in.");
+            }
+
             if (required is { } mustFollow)
             {
                 FreshSignInCookie.Set(context, returnUrl, mustFollow);
@@ -306,9 +323,17 @@ internal static class ProtocolEndpoints
             }
 
             var clientId = code.GetClaim(Claims.ClientId)!;
+
+            // Signed in through a provider this client doesn't take: never show its consent, say how to go on instead.
+            var current = await context.AuthenticateAsync(options.Value.SignInScheme).ConfigureAwait(false);
+            if (current.Succeeded && !ClientProviders.Allows(ClientProviders.Find(options.Value, clientId), SignInPrincipal.ProviderOf(current.Principal)))
+            {
+                return Results.Redirect($"{Page}?error={ClientProvidersError}");
+            }
+
             var application = await applications.FindByClientIdAsync(clientId, context.RequestAborted).ConfigureAwait(false);
             var client = application is null ? null : await applications.GetDisplayNameAsync(application, context.RequestAborted).ConfigureAwait(false);
-            var ticket = new DeviceConsentTicket(userCode ?? string.Empty, clientId, client ?? clientId).Serialize();
+            var ticket = new DeviceConsentTicket(userCode ?? string.Empty, clientId, client ?? clientId, code.GetCreationDate()).Serialize();
             var consent = Consent(context).Protect(ticket, DeviceConsentTicket.Lifetime);
             return Results.Redirect($"{Page}?user_code={Uri.EscapeDataString(userCode ?? string.Empty)}&consent={Uri.EscapeDataString(consent)}");
         }
@@ -345,6 +370,17 @@ internal static class ProtocolEndpoints
         if (!ClientProviders.Allows(ClientProviders.Find(options.Value, code.GetClaim(Claims.ClientId)), SignInPrincipal.ProviderOf(signedIn.Principal)))
         {
             return Results.Redirect($"{Page}?error={ClientProvidersError}");
+        }
+
+        // A device code is the classic phishing lure: a sign-in from before the code was asked for doesn't approve it. The user
+        // signs in again (providers are asked to authenticate again, as for max_age=0) and comes back to this code's confirmation.
+        if (code.GetCreationDate() is { } requested
+            && (SignInPrincipal.SignedInAt(signedIn.Principal, names) is not { } signedInAt || signedInAt < requested - FreshSignIn.ClockSkew))
+        {
+            var after = requested.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return Results.Challenge(
+                new AuthenticationProperties { RedirectUri = $"/connect/verify?user_code={Uri.EscapeDataString(userCode ?? string.Empty)}&{FreshSignIn.Parameter}={after}" },
+                [signInScheme]);
         }
 
         var strength = new AuthenticationStrength(signedIn.Principal!.FindAll(names.AuthenticationMethods).Select(claim => claim.Value));
@@ -448,16 +484,20 @@ internal static class ProtocolEndpoints
     private const string ClientProvidersError = "provider_not_allowed";
 
     /// <summary>
-    /// Whether the end-session request is the user's own: an <c>id_token_hint</c> for this very session (the client knows
-    /// it), a navigation from this site itself (<c>Sec-Fetch-Site</c>), or the confirmation form posted back.
+    /// Whether the end-session request is the user's own: an <c>id_token_hint</c> for this very session (never a
+    /// <c>logout_hint</c> alone), a navigation from this site
+    /// itself (<c>Sec-Fetch-Site: same-origin</c>), or the confirmation form posted back. <c>Sec-Fetch-Site: none</c> (the
+    /// address bar, a bookmark, a link opened from a mail program) is not enough: the user confirms (review AUTHN-R5).
     /// </summary>
     private static async Task<bool> SignOutIntendedAsync(HttpContext context, System.Security.Claims.ClaimsPrincipal signedIn, Microsoft.AspNetCore.Antiforgery.IAntiforgery antiforgery, ClaimNames names)
     {
-        if (context.Request.Headers["Sec-Fetch-Site"].ToString() is "same-origin" or "none")
+        if (string.Equals(context.Request.Headers["Sec-Fetch-Site"].ToString(), "same-origin", StringComparison.Ordinal))
         {
             return true;
         }
 
+        // A logout_hint (even this session's sid, with a client_id) never skips the confirmation: every access token carries
+        // both, so any API that saw one could sign the user out. Only an ID token for this session proves the client's request.
         if (HttpMethods.IsPost(context.Request.Method) && context.Request.HasFormContentType
             && string.Equals(context.Request.Form["confirm"], "yes", StringComparison.Ordinal)
             && await antiforgery.IsRequestValidAsync(context).ConfigureAwait(false))

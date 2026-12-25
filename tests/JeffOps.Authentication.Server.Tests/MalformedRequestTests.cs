@@ -238,6 +238,9 @@ public sealed class MalformedRequestTests
                 ["JeffOps:TokenServer:Clients:3:Kind"] = "Public",
                 ["JeffOps:TokenServer:Clients:3:GrantTypes:0"] = "urn:ietf:params:oauth:grant-type:device_code",
                 ["JeffOps:TokenServer:Clients:3:Scopes:0"] = "openid",
+
+                // connect/par is served only while some client may push (D32).
+                ["JeffOps:TokenServer:Clients:0:AllowPushedAuthorization"] = "true",
             },
             configure: builder =>
             {
@@ -255,6 +258,8 @@ public sealed class MalformedRequestTests
 
         public IReadOnlyList<string> Errors =>
             [.. _entries.Where(entry => entry.Level >= LogLevel.Error).Select(entry => $"{entry.Category}: {entry.Message} {entry.Exception?.GetType().Name}")];
+
+        public IReadOnlyList<string> Messages => [.. _entries.Select(entry => entry.Message)];
 
         public IReadOnlyList<string> WithException =>
             [.. _entries.Where(entry => entry.Exception is not null && entry.Level >= LogLevel.Information).Select(entry => $"{entry.Category}: {entry.Exception!.GetType().Name}")];

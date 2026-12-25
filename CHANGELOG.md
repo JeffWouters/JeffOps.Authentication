@@ -8,6 +8,85 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 ### Security
 
 - `Microsoft.Bcl.Cryptography` pinned to 10.0.16: 10.0.2, pulled in by the token libraries, has a high severity advisory.
+- **Anonymous store growth** (D32). Pushed authorization requests, device and user codes, the OpenIddict client's state
+  tokens (a sign-in at an upstream provider) and authorization codes are deleted every minute once expired longer than
+  `TokenServer:ShortLivedRetention` (default 5 minutes, at most 1 hour) instead of after `PruneAfter` (14 days); refresh
+  and access tokens keep `PruneAfter`. A pushed request lives `TokenServer:Par:RequestLifetime` (default 10 minutes,
+  1–15; was 1 hour) so a sign-in with MFA still completes, its parameters may add up to
+  `TokenServer:Par:MaxParametersBytes` (default 8,192, 1,024–65,536) and its `state` to `TokenServer:Par:MaxStateLength`
+  characters (default 512, 64–4,096; OpenIddict-based clients need about 2,048) (`invalid_request` above that); the
+  parameters are counted in UTF-8 bytes, `state` in UTF-16 characters. An index on the tokens' (`Type`,
+  `ExpirationDate`) serves the sweep (SQL Server migration `TokenSweepIndex`, built online where the edition allows).
+  `signin/{provider}`, `account/login/discover` and
+  `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256: 400, or at `connect/authorize`
+  an `invalid_request` error for the client.
+- **Encryption key rotation** (AUTHN-11): the database encryption key (refresh tokens and codes) rotates every
+  `SigningKeys:EncryptionRotationInterval` (90 days), also while Key Vault signs. A successor only decrypts for
+  `ActivationDelay` before it encrypts, so every replica has loaded it; the old key decrypts for `Overlap`, then retires
+  (events 8206, 8207). The server's credentials now also reload when the database store changes while another provider signs.
+- **Login hardening** (AUTHN-21): without tenant-registered providers, the sign-in pages' `form-action` lists only the
+  providers and the clients' redirect origins instead of any `https:`; discovery and the key set answer
+  `Cache-Control: public, max-age=300`; a claim the provider left out for having too many values (Entra's group overage)
+  reaches the client as `<type>_overage=true`, so a missing list is not read as no groups.
+- **Replicas starting together** (AUTHN-13): seeding scopes and clients is tried again (up to 5 times, event 8808) when
+  another instance wrote the same rows at the same moment, instead of the process exiting at startup.
+- **`email_verified` in every user token** (AUTHN-18): access tokens (sessions, personal access tokens, impersonation
+  and tenant switch) carry `email_verified` next to `email`, ID tokens with the `email` scope too. `email_verified` is
+  this server's own claim now: **breaking** for a client listing it in `UpstreamClaims` (startup fails).
+- **Provider refresh tokens go at sign-out** (AUTHN-6): signing out of a session deletes the provider's refresh token
+  kept for it at once, not at the next maintenance pass. It is kept for the longest client session lifetime.
+- **Upstream roles and groups follow the provider** (AUTHN-5): at each session check the provider's new ID token gives
+  the latest values of the claims clients take from it (`UpstreamClaims`) that the provider puts in every ID token
+  (`ExternalProviderInfo.IdentityTokenClaims`; Entra: `wids`, `groups`, `roles`, `acct`; OIDC providers:
+  `IdentityTokenClaims`, default none); they replace the sign-in's values in the session's tokens from then on, so a
+  withdrawn role is gone within one check interval. Kept with the provider's refresh token (Data Protection). **Breaking**
+  for custom `IProviderSessionChecks`: `StandsAsync` became `CheckAsync`, returning `ProviderSessionCheck`.
+- **Back-channel logout** (AUTHN-10): only clients holding a token of the account that hasn't expired are told; a
+  client that can't be reached, or answers 5xx, 408 or 429, is tried again after 5, 10, 20, 30, 60 and 60 seconds,
+  independent of the request (in memory: a restart drops waiting retries; event 8823 when giving up, 8824 when over
+  1,000 wait); every attempt carries a new logout token that expires after 2 minutes (was 1 hour); a refresh token used
+  again after the reuse leeway tells the clients that its session ended.
+- **Key Vault rotation: publish first, sign later** (AUTHN-9). The provider publishes the two newest enabled versions
+  of the key (also right after a restart) and a new version signs only `KeyVault:ActivationDelay` (default 1 hour, at
+  least twice the check interval) after Key Vault created it; until then the version before it signs. A disabled
+  version is dropped at the next check. `KeyVault:RefreshInterval` defaults to 5 minutes (was 1 hour). Event 8403 logs
+  a newly published version. The identity needs to list the key's versions (Key Vault Crypto User does).
+- **No unused database signing keys** (AUTHN-19): while another provider signs (Key Vault, a certificate), the database
+  key store creates no signing key, rotation doesn't run, and signing keys left in the table are retired at start
+  (event 8205).
+- **Device codes** (AUTHN-7): approving one needs a sign-in made after the device asked for it, otherwise the user signs
+  in again (providers are asked to authenticate again); the confirmation shows when the device asked; a client limited
+  to some providers never shows its confirmation to another sign-in; device and user codes live 5 minutes (was 10).
+- **PAR is opt-in per client** (`ClientDefinition.AllowPushedAuthorization`; `RequirePushedAuthorization` implies it).
+  **Breaking:** a code-flow client no longer gets the PAR permission by default, and while no client may push,
+  `connect/par` isn't served or advertised.
+- **Per-client protocol limits** (D34): every protocol request counts per client and caller address, whatever
+  credentials it carries (`ProtocolPerClientAddress`, 300 a minute, below the 600 per address), so callers naming a
+  public client can't lock out its users. A request naming no client, an unknown one, or one longer than 200 characters
+  counts as the one unknown client; where clients are authenticated, a Basic header that can't be read is refused with
+  400. A confidential client's own bucket counts in addition only at the endpoints where OpenIddict authenticates clients
+  (token, introspection, revocation, PAR, device authorization), and only once a secret was checked or an assertion
+  validated: a forged Basic header elsewhere neither skips counting nor uses up the real client's permits. A confidential
+  client is held to `ProtocolPerClientAddress` from each of its addresses too: raise it for a busy BFF behind one address.
+- **Bounded limiter memory**: partitions are kept by a 128-bit hash of their name; values over 320 characters (email
+  addresses) count by their SHA-256. A megabyte-long `client_id` or email address no longer makes the limiter keep it.
+- **What anonymous callers make the store keep** (D32, D34): a public client's pushed and device requests count per
+  client and address first (`StoringPerClientAddress`, 10 a minute), then, once OpenIddict found them valid and just before
+  they are stored, from all addresses together (`StoringPerPublicClient`, 60 a minute); a full limiter refuses new
+  partitions of these limits. Upstream OIDC sign-ins no longer store their state (the OpenIddict client's token storage is
+  disabled, as in the BFF; the state travels in the protected state parameter), so `signin/{provider}` has only a limit
+  per address (`UpstreamSignInsPerAddress`, 10 a minute, IPv6 by /48), answered by the login page (`error=busy`,
+  `Retry-After`). The arithmetic is in DESIGN.md §7.3.2.
+- With a module switched off, its enterprise routes refuse registering a provider or creating a SCIM token (404).
+- 429 answers are logged once per window and limit (event 8805, `rate_limit_refused`), not per request.
+
+### Added
+
+- **Feature switches** (`TokenServer:Features`, D33, all on by default): `Introspection`, `ClientCredentials`, `JwtBearer`,
+  `PersonalAccessTokens`, `Scim`, `TenantOidc`, `TenantSaml`. Off, the endpoint isn't served or advertised, the grant is
+  unsupported, the module maps no routes; a client configured with a grant that is off stops the server at startup.
+  Data stored for a module that is off is reported at startup, one Warning per module with a row count and no tenant
+  (`feature_off_with_data feature=Scim rows=N`; events 8806 and 8903).
 
 ### Added
 

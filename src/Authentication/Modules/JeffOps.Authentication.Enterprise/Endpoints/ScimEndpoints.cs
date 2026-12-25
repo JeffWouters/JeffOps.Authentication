@@ -42,9 +42,17 @@ public static partial class ScimEndpoints
     /// <summary>The largest <c>Bulk</c> request body, in bytes.</summary>
     public const int MaxBulkPayloadBytes = 1024 * 1024;
 
+    /// <summary>
+    /// Maps the SCIM routes under <see cref="Root"/>. Maps nothing while
+    /// <see cref="JeffOps.Authentication.Application.TokenServerFeatures.Scim"/> is off.
+    /// </summary>
     public static IEndpointRouteBuilder MapJeffOpsScim(this IEndpointRouteBuilder endpoints)
     {
         ArgumentNullException.ThrowIfNull(endpoints);
+        if (!endpoints.ServiceProvider.GetRequiredService<Microsoft.Extensions.Options.IOptions<JeffOps.Authentication.Application.TokenServerOptions>>().Value.Features.Scim)
+        {
+            return endpoints;
+        }
 
         var scim = endpoints.MapGroup(Root).WithTags("SCIM").AllowAnonymous().DisableAntiforgery().AddEndpointFilter<ScimTokenFilter>();
 

@@ -95,7 +95,8 @@ public static class EntraFederationExtensions
         });
 
         builder.Services.AddSingleton<IExternalIdentityMapper>(provider => new EntraIdentityMapper(
-            new ExternalProviderInfo(name, options.DisplayName) { SessionCheckInterval = options.SessionCheckInterval },
+            // Entra's ID tokens, refreshed ones too, carry the roles, groups and account type it is configured to emit.
+            new ExternalProviderInfo(name, options.DisplayName) { SessionCheckInterval = options.SessionCheckInterval, IdentityTokenClaims = ["wids", "groups", "roles", "acct"] },
             provider.GetRequiredService<IOptions<FederationOptions>>()));
         return builder;
     }

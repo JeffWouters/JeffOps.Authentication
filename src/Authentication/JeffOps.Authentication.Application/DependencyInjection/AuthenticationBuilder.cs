@@ -19,4 +19,11 @@ public sealed record AuthenticationBuilder(IServiceCollection Services, IConfigu
         Services.AddSingleton<ITokenKeyProvider, TProvider>();
         return this;
     }
+
+    /// <summary>
+    /// Whether the feature <paramref name="name"/> (a <see cref="TokenServerFeatures"/> property) is on in configuration, for
+    /// modules that register nothing when it is off. On unless set to <c>false</c>.
+    /// </summary>
+    public bool IsFeatureOn(string name) =>
+        !bool.TryParse(Configuration[$"{TokenServerOptions.SectionName}:{nameof(TokenServerOptions.Features)}:{name}"], out var on) || on;
 }

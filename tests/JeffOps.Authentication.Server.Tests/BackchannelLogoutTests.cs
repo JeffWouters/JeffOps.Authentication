@@ -3,50 +3,210 @@ using System.Diagnostics;
 using System.Net;
 using JeffOps.Authentication.Application.Features.Sessions.EndSession;
 using JeffOps.Authentication.SharedKernel.Handlers;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.IdentityModel.JsonWebTokens;
 
 namespace JeffOps.Authentication.Server.Tests;
 
 /// <summary>Back-channel logout to clients when a session ends (OpenID Connect Back-Channel Logout 1.0).</summary>
 public sealed class BackchannelLogoutTests
 {
+    private const string Bff = "JeffOps:TokenServer:Clients:0:BackchannelLogoutUri";
+    private const string Service = "JeffOps:TokenServer:Clients:1:BackchannelLogoutUri";
+
     [Fact]
-    public async Task Clients_are_told_at_once_and_a_hanging_one_doesn_t_hold_up_signing_out()
+    public async Task Only_clients_holding_a_grant_of_the_account_are_told_with_a_short_lived_token()
     {
-        var clients = new SlowClients();
-        await using var host = await TokenServerHost.StartAsync(
-            new()
-            {
-                ["JeffOps:TokenServer:BackchannelLogoutTimeout"] = "00:00:02",
-                ["JeffOps:TokenServer:Clients:0:BackchannelLogoutUri"] = "https://a.test/logout",
-                ["JeffOps:TokenServer:Clients:1:BackchannelLogoutUri"] = "https://b.test/logout",
-                ["JeffOps:TokenServer:Clients:2:BackchannelLogoutUri"] = "https://hangs.test/logout",
-            },
-            configure: builder => builder.Services.AddHttpClient("JeffOps.BackchannelLogout").ConfigurePrimaryHttpMessageHandler(() => clients));
+        var clients = new Clients();
+        await using var host = await StartAsync(clients, new() { [Bff] = "https://a.test/logout", [Service] = "https://b.test/logout" });
         var account = await host.CreateAccountAsync();
+        (await host.SignInAsync(account.Id)).Status.ShouldBe(HttpStatusCode.OK);
 
-        var elapsed = Stopwatch.StartNew();
-        await using (var scope = host.Services.CreateAsyncScope())
-        {
-            (await scope.ServiceProvider.GetRequiredService<ICommandHandler<EndSessionCommand>>()
-                .HandleAsync(new EndSessionCommand(account.Id, "session-1"), TestContext.Current.CancellationToken)).IsSuccess.ShouldBeTrue();
-        }
+        await EndSessionAsync(host, account.Id);
 
-        elapsed.Stop();
-        clients.Told.ShouldBe(["a.test", "b.test"], ignoreOrder: true);
-        elapsed.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(6), "the clients are told together, and the hanging one only until the timeout");
-        TestContext.Current.SendDiagnosticMessage($"Signing out with two 100 ms clients and one hanging: {elapsed.ElapsedMilliseconds} ms");
+        clients.Told.ShouldBe(["a.test"], "the service client holds no grant of this account");
+        var token = new JsonWebToken(clients.Tokens.Single());
+        (token.ValidTo - token.IssuedAt).ShouldBeLessThanOrEqualTo(TimeSpan.FromSeconds(120));
     }
 
-    /// <summary>Two clients that answer after 100 ms, and one that never answers.</summary>
-    private sealed class SlowClients : HttpMessageHandler
+    [Fact]
+    public async Task A_client_whose_tokens_have_all_expired_is_still_told()
     {
+        var clients = new Clients();
+        await using var host = await StartAsync(clients, new() { [Bff] = "https://a.test/logout" });
+        var account = await host.CreateAccountAsync();
+        (await host.SignInAsync(account.Id)).Status.ShouldBe(HttpStatusCode.OK);
+        await using (var scope = host.Services.CreateAsyncScope())
+        {
+            var past = host.Time.GetUtcNow().UtcDateTime.AddMinutes(-1);
+            await scope.ServiceProvider.GetRequiredService<JeffOps.Authentication.Infrastructure.Persistence.AuthenticationDbContext>()
+                .Set<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreToken>()
+                .ExecuteUpdateAsync(setters => setters.SetProperty(token => token.ExpirationDate, past), TestContext.Current.CancellationToken);
+        }
+
+        await EndSessionAsync(host, account.Id);
+
+        clients.Told.ShouldBe(["a.test"], "the client may still keep a session of its own");
+    }
+
+    [Fact]
+    public async Task A_hanging_client_doesn_t_hold_up_signing_out()
+    {
+        var clients = new Clients();
+        await using var host = await StartAsync(clients, new() { ["JeffOps:TokenServer:BackchannelLogoutTimeout"] = "00:00:02", [Bff] = "https://hangs.test/logout" });
+        var account = await host.CreateAccountAsync();
+        (await host.SignInAsync(account.Id)).Status.ShouldBe(HttpStatusCode.OK);
+
+        var elapsed = Stopwatch.StartNew();
+        await EndSessionAsync(host, account.Id);
+        elapsed.Stop();
+
+        elapsed.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(6), "the hanging client is waited for only until the timeout");
+    }
+
+    [Fact]
+    public async Task A_client_down_for_half_a_minute_is_told_once_it_is_back()
+    {
+        var clients = new Clients { Down = true };
+        await using var host = await StartAsync(clients, new() { [Bff] = "https://a.test/logout" });
+        var account = await host.CreateAccountAsync();
+        (await host.SignInAsync(account.Id)).Status.ShouldBe(HttpStatusCode.OK);
+
+        await EndSessionAsync(host, account.Id);
+        clients.Told.ShouldBeEmpty();
+        clients.Attempts.ShouldBe(1);
+
+        // Down for the first retries (5 and 10 s later), up again at 30 s.
+        await AdvanceUntilAsync(host, TimeSpan.FromSeconds(5), () => clients.Attempts >= 2);
+        await AdvanceUntilAsync(host, TimeSpan.FromSeconds(10), () => clients.Attempts >= 3);
+        clients.Down = false;
+        await AdvanceUntilAsync(host, TimeSpan.FromSeconds(20), () => !clients.Told.IsEmpty);
+
+        clients.Told.ShouldBe(["a.test"]);
+    }
+
+    [Fact]
+    public async Task A_refresh_token_used_again_after_the_leeway_tells_the_clients()
+    {
+        var clients = new Clients();
+        await using var host = await StartAsync(clients, new() { [Bff] = "https://a.test/logout" });
+        var account = await host.CreateAccountAsync();
+        var tokens = await host.SignInAsync(account.Id);
+        var refreshToken = tokens.Body.GetProperty("refresh_token").GetString()!;
+        (await host.RefreshAsync(refreshToken)).Status.ShouldBe(HttpStatusCode.OK);
+        clients.Told.ShouldBeEmpty();
+
+        host.Time.Advance(TimeSpan.FromMinutes(1));
+        (await host.RefreshAsync(refreshToken)).Error.ShouldBe("invalid_grant");
+
+        clients.Told.ShouldBe(["a.test"]);
+        new JsonWebToken(clients.Tokens.Single()).TryGetPayloadValue<string>("sid", out var sid).ShouldBeTrue();
+        sid.ShouldNotBeNullOrEmpty();
+        await using var scope = host.Services.CreateAsyncScope();
+        (await scope.ServiceProvider.GetRequiredService<JeffOps.Authentication.Application.Abstractions.IEndedSessions>().IsEndedAsync(sid, TestContext.Current.CancellationToken))
+            .ShouldBeTrue("the server ended the session it told the clients about");
+    }
+
+    [Fact]
+    public async Task A_refresh_token_used_again_after_the_session_ended_still_tells_the_clients()
+    {
+        var clients = new Clients();
+        await using var host = await StartAsync(clients, new() { [Bff] = "https://a.test/logout" });
+        var account = await host.CreateAccountAsync();
+        var tokens = await host.SignInAsync(account.Id);
+        var refreshToken = tokens.Body.GetProperty("refresh_token").GetString()!;
+        var sid = new JsonWebToken(tokens.Body.GetProperty("id_token").GetString()!).GetClaim("sid").Value;
+        (await host.RefreshAsync(refreshToken)).Status.ShouldBe(HttpStatusCode.OK);
+
+        // The session ended already, but its notice was lost (a restart, retries used up): a reuse afterwards tells them.
+        await using (var scope = host.Services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<JeffOps.Authentication.Application.Abstractions.IEndedSessions>()
+                .EndAsync(sid, account.Id, host.Time.GetUtcNow(), TestContext.Current.CancellationToken);
+        }
+
+        host.Time.Advance(TimeSpan.FromMinutes(1));
+        (await host.RefreshAsync(refreshToken)).Error.ShouldBe("invalid_grant");
+        clients.Told.ShouldBe(["a.test"]);
+    }
+
+    [Fact]
+    public void Reuse_notices_go_out_once_a_minute_per_session_and_never_stay_silent_when_full()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var notices = new JeffOps.Authentication.Infrastructure.Server.ReuseNotices(time);
+
+        notices.TryClaim("s1").ShouldBeTrue();
+        notices.TryClaim("s1").ShouldBeFalse("within the minute");
+        notices.TryClaim("s2").ShouldBeTrue("another session");
+        time.Advance(TimeSpan.FromMinutes(1));
+        notices.TryClaim("s1").ShouldBeTrue("a minute later");
+
+        for (var i = 0; i < JeffOps.Authentication.Infrastructure.Server.ReuseNotices.MaxSessions; i++)
+        {
+            notices.TryClaim($"f{i}");
+        }
+
+        notices.TryClaim("s1").ShouldBeFalse("s1 is still recent");
+        notices.TryClaim("new").ShouldBeTrue("full: sent rather than suppressed");
+    }
+
+    private static Task<TokenServerHost> StartAsync(Clients clients, Dictionary<string, string?> settings) =>
+        TokenServerHost.StartAsync(settings, configure: builder => builder.Services.AddHttpClient("JeffOps.BackchannelLogout").ConfigurePrimaryHttpMessageHandler(() => clients));
+
+    private static async Task EndSessionAsync(TokenServerHost host, Guid accountId)
+    {
+        await using var scope = host.Services.CreateAsyncScope();
+        (await scope.ServiceProvider.GetRequiredService<ICommandHandler<EndSessionCommand>>()
+            .HandleAsync(new EndSessionCommand(accountId, "session-1"), TestContext.Current.CancellationToken)).IsSuccess.ShouldBeTrue();
+    }
+
+    /// <summary>
+    /// Moves the server's clock on, then waits (real time, at most 5 s) for the retry it started, moving the clock a second
+    /// further each time in case the retry was scheduled just after the clock moved.
+    /// </summary>
+    private static async Task AdvanceUntilAsync(TokenServerHost host, TimeSpan by, Func<bool> done)
+    {
+        host.Time.Advance(by);
+        var waited = Stopwatch.StartNew();
+        while (!done() && waited.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            await Task.Delay(50, TestContext.Current.CancellationToken);
+            if (!done())
+            {
+                host.Time.Advance(TimeSpan.FromSeconds(1));
+            }
+        }
+
+        done().ShouldBeTrue($"nothing happened {by} later");
+    }
+
+    /// <summary>Clients that answer after a moment; hangs.test never answers; while down, every client answers 503.</summary>
+    private sealed class Clients : HttpMessageHandler
+    {
+        private int _attempts;
+
         public ConcurrentBag<string> Told { get; } = [];
+
+        public ConcurrentBag<string> Tokens { get; } = [];
+
+        public bool Down { get; set; }
+
+        public int Attempts => Volatile.Read(ref _attempts);
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            Interlocked.Increment(ref _attempts);
             var host = request.RequestUri!.Host;
-            await Task.Delay(host == "hangs.test" ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(100), cancellationToken);
+            await Task.Delay(host == "hangs.test" ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(20), cancellationToken);
+            if (Down)
+            {
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            }
+
+            var form = await request.Content!.ReadAsStringAsync(cancellationToken);
+            Tokens.Add(Uri.UnescapeDataString(form["logout_token=".Length..]));
             Told.Add(host);
             return new HttpResponseMessage(HttpStatusCode.OK);
         }

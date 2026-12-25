@@ -91,6 +91,7 @@ public sealed class SessionBuilder(ITenantDirectory tenants, ClaimNames names, I
         {
             new(names.Subject, account.Id.ToString()),
             new(names.Email, account.Email),
+            new(EmailVerifiedClaim.Type, EmailVerifiedClaim.Value(account.EmailVerified), System.Security.Claims.ClaimValueTypes.Boolean),
             new(names.AuthenticationTime, signedInAt.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64),
         };
 
