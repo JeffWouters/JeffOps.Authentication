@@ -70,18 +70,36 @@ internal static class ProtocolRateLimits
                     return;
                 }
 
+                // Only a configured client gets partitions of its own: any other name (unknown, or longer than any client id)
+                // counts as "unknown", so a request can't make the limiter keep a key of its choosing, megabytes long.
+                var client = clientId.Length <= MaxClientIdLength
+                    ? Application.Federation.ClientProviders.Find(services.GetRequiredService<IOptions<Application.TokenServerOptions>>().Value, clientId)
+                    : null;
+                var partition = client is null ? UnknownClient : clientId;
+
                 // Every request naming a client counts per client and address, whatever credentials it carries, so callers
                 // elsewhere can't lock everyone out of a client such as a browser app, and nothing goes uncounted (D34).
-                if (!limiter.TryAcquire(options.ProtocolPerClient, RateLimitPartitions.For("protocol-client-address", clientId + "\n" + ClientAddressPartition.Key(http.HttpContext.Connection.RemoteIpAddress)), out wait))
+                if (!limiter.TryAcquire(options.ProtocolPerClientAddress, RateLimitPartitions.For("protocol-client-address", partition + "\n" + ClientAddressPartition.Key(http.HttpContext.Connection.RemoteIpAddress)), out wait))
                 {
-                    await TooManyAsync(response, wait, "protocol-client-address", options.ProtocolPerClient).ConfigureAwait(false);
+                    await TooManyAsync(response, wait, "protocol-client-address", options.ProtocolPerClientAddress).ConfigureAwait(false);
+                    context.HandleRequest();
+                    return;
+                }
+
+                // What a public client's pushed requests and device codes store, from all addresses together: anyone can
+                // send them, and each is a row until it is swept (D32, D34).
+                if (client is { Kind: Application.ClientKind.Public }
+                    && context.EndpointType is OpenIddictServerEndpointType.PushedAuthorization or OpenIddictServerEndpointType.DeviceAuthorization
+                    && !limiter.TryAcquire(options.StoringPerPublicClient, RateLimitPartitions.For("protocol-storing-client", clientId), out wait))
+                {
+                    await TooManyAsync(response, wait, "protocol-storing-client", options.StoringPerPublicClient).ConfigureAwait(false);
                     context.HandleRequest();
                     return;
                 }
 
                 // A confidential client presenting credentials where OpenIddict authenticates clients also counts in its own
                 // bucket, once they are verified (below): naming it, or sending a header, doesn't use up its permits.
-                if (AuthenticatesClients(context.EndpointType) && IsConfidential(services, clientId) && PresentsCredentials(http, form))
+                if (client is { Kind: Application.ClientKind.Confidential } && AuthenticatesClients(context.EndpointType) && PresentsCredentials(http, form))
                 {
                     context.Transaction.Properties[PendingClientProperty] = clientId;
                 }
@@ -133,9 +151,11 @@ internal static class ProtocolRateLimits
         OpenIddictServerEndpointType.Token or OpenIddictServerEndpointType.Introspection or OpenIddictServerEndpointType.Revocation
         or OpenIddictServerEndpointType.PushedAuthorization or OpenIddictServerEndpointType.DeviceAuthorization;
 
-    private static bool IsConfidential(IServiceProvider services, string clientId) =>
-        Application.Federation.ClientProviders.Find(services.GetRequiredService<IOptions<Application.TokenServerOptions>>().Value, clientId)
-            is { Kind: Application.ClientKind.Confidential };
+    /// <summary>Longer than any client id this server configures (the validator holds clients to it).</summary>
+    internal const int MaxClientIdLength = 200;
+
+    /// <summary>The partition of every request naming a client this server doesn't have.</summary>
+    private const string UnknownClient = "\0unknown";
 
     /// <summary>Whether the request carries client credentials: HTTP Basic, a <c>client_secret</c> or a <c>client_assertion</c>.</summary>
     private static bool PresentsCredentials(HttpRequest http, IFormCollection? form) =>

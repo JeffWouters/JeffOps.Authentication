@@ -55,8 +55,29 @@ public sealed class RateLimitOptions
     /// <summary>Protocol requests (authorize, token, PAR, device, introspection, revocation, …) from one address. Default: 600 a minute.</summary>
     public RateLimit ProtocolPerAddress { get; set; } = new(600, TimeSpan.FromMinutes(1));
 
-    /// <summary>Protocol requests naming one client. Default: 3,000 a minute.</summary>
+    /// <summary>Protocol requests of one confidential client, counted once its credentials are verified. Default: 3,000 a minute.</summary>
     public RateLimit ProtocolPerClient { get; set; } = new(3_000, TimeSpan.FromMinutes(1));
+
+    /// <summary>
+    /// Protocol requests naming one client from one address, whatever credentials they carry; a name this server has no
+    /// client for counts as one unknown client. Below <see cref="ProtocolPerAddress"/>, so it binds. Default: 300 a minute.
+    /// </summary>
+    public RateLimit ProtocolPerClientAddress { get; set; } = new(300, TimeSpan.FromMinutes(1));
+
+    /// <summary>
+    /// Pushed authorization requests and device authorization requests of one public client, from all addresses together:
+    /// each stores a row until it is swept (docs/DESIGN.md D34 has the arithmetic). Default: 60 a minute.
+    /// </summary>
+    public RateLimit StoringPerPublicClient { get; set; } = new(60, TimeSpan.FromMinutes(1));
+
+    /// <summary>
+    /// Sign-ins started at an upstream provider (<c>signin/{provider}</c>), from all addresses together: each stores the
+    /// sign-in's state until it is swept. Default: 300 a minute.
+    /// </summary>
+    public RateLimit UpstreamSignIns { get; set; } = new(300, TimeSpan.FromMinutes(1));
+
+    /// <summary>Sign-ins started at an upstream provider from one address, so one caller can't use up <see cref="UpstreamSignIns"/>. Default: 30 a minute.</summary>
+    public RateLimit UpstreamSignInsPerAddress { get; set; } = new(30, TimeSpan.FromMinutes(1));
 
     /// <summary>SCIM requests with one bearer token. Default: 1,200 a minute.</summary>
     public RateLimit ScimPerToken { get; set; } = new(1_200, TimeSpan.FromMinutes(1));
@@ -72,7 +93,16 @@ public sealed class RequestRateLimiter(TimeProvider time)
     /// <summary>The most partitions counted at once.</summary>
     public const int MaxPartitions = 200_000;
 
+    /// <summary>
+    /// The longest value a limit should count by (an email address, a client id): anything longer is the caller's choosing,
+    /// and is counted under one shared partition instead (<see cref="RateLimitPartitions.Bounded"/>).
+    /// </summary>
+    public const int MaxValueLength = 256;
+
     private static readonly long SweepInterval = TimeSpan.TicksPerMinute;
+
+    /// <summary>How many partitions are counted now.</summary>
+    public int PartitionCount => _counters.Count;
 
     private readonly ConcurrentDictionary<string, Counter> _counters = new(StringComparer.Ordinal);
     private long _nextSweep;
@@ -153,4 +183,15 @@ public static class RateLimitPartitions
 {
     /// <summary>The partition of <paramref name="value"/> for <paramref name="kind"/>, such as <c>signin-account</c>.</summary>
     public static string For(string kind, string? value) => kind + "\n" + (value ?? string.Empty);
+
+    /// <summary>
+    /// The partition of a value a request supplies (an email address, say): itself up to
+    /// <see cref="RequestRateLimiter.MaxValueLength"/> characters, otherwise one shared "overlong" partition per
+    /// <paramref name="address"/>, so no request makes the limiter keep a key of its choosing.
+    /// </summary>
+    public static string Bounded(string kind, string value, string address)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        return value.Length <= RequestRateLimiter.MaxValueLength ? For(kind, value) : For(kind, "\0overlong\n" + address);
+    }
 }

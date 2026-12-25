@@ -55,7 +55,7 @@ internal static class ProtocolEndpoints
         // as at signin/{provider} (D32).
         if (!Abstractions.Http.SignInInputLimits.Allows(null, request.LoginHint))
         {
-            return Features.Federation.FederationEndpoints.TooLong();
+            return Forbid(Errors.InvalidRequest, $"The login_hint parameter can't be longer than {Abstractions.Http.SignInInputLimits.MaxLoginHintLength} characters.");
         }
 
         var signedIn = await context.AuthenticateAsync(signInScheme).ConfigureAwait(false);
@@ -106,7 +106,7 @@ internal static class ProtocolEndpoints
                         var silent = ReturnUrl(SilentSignIn.Parameter, SilentSignIn.Value);
                         if (!Abstractions.Http.SignInInputLimits.Allows(silent, null))
                         {
-                            return Features.Federation.FederationEndpoints.TooLong();
+                            return Forbid(Errors.InvalidRequest, "The request is too long to return to after signing in.");
                         }
 
                         var loginHint = string.IsNullOrEmpty(request.LoginHint) ? string.Empty : $"&login_hint={Uri.EscapeDataString(request.LoginHint)}";
@@ -143,7 +143,7 @@ internal static class ProtocolEndpoints
             var returnUrl = context.Request.PathBase + context.Request.Path + QueryString.Create(parameters);
             if (!Abstractions.Http.SignInInputLimits.Allows(returnUrl, null))
             {
-                return Features.Federation.FederationEndpoints.TooLong();
+                return Forbid(Errors.InvalidRequest, "The request is too long to return to after signing in.");
             }
 
             if (required is { } mustFollow)

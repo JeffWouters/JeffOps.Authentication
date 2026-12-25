@@ -125,11 +125,21 @@ public sealed class TokenServerOptions
 /// </summary>
 public sealed class PushedAuthorizationOptions
 {
-    /// <summary>The longest <c>state</c>, in characters: 64 to 4096. Default: 512.</summary>
+    /// <summary>The longest <c>state</c>, in UTF-16 characters (<see cref="string.Length"/>): 64 to 4096. Default: 512.</summary>
     public int MaxStateLength { get; set; } = 512;
 
-    /// <summary>The most a request's parameters (names and values) may add up to, in UTF-8 bytes: 1024 to 65536. Default: 8192.</summary>
+    /// <summary>
+    /// The most a request's parameters (names and values) may add up to, in UTF-8 bytes (as stored, not UTF-16 characters):
+    /// 1024 to 65536. Default: 8192.
+    /// </summary>
     public int MaxParametersBytes { get; set; } = 8 * 1024;
+
+    /// <summary>
+    /// How long a pushed request can be used (its <c>request_uri</c>'s <c>expires_in</c>): 1 to 15 minutes. Default: 10 minutes.
+    /// The browser comes back to <c>connect/authorize?request_uri=…</c> after signing in, MFA included, so this must cover a
+    /// whole sign-in.
+    /// </summary>
+    public TimeSpan RequestLifetime { get; set; } = TimeSpan.FromMinutes(10);
 }
 
 /// <summary>

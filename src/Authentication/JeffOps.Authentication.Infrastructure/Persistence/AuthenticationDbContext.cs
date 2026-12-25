@@ -50,6 +50,11 @@ public sealed class AuthenticationDbContext(DbContextOptions<AuthenticationDbCon
         modelBuilder.HasDefaultSchema(Schema);
         modelBuilder.UseOpenIddict();
 
+        // The sweep deletes short-lived tokens by type and expiry every minute (StoreMaintenance, D32): without this index it
+        // scans the whole table, refresh tokens and all.
+        modelBuilder.Entity<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreToken>()
+            .HasIndex(token => new { token.Type, token.ExpirationDate });
+
         modelBuilder.Entity<Account>(account =>
         {
             account.ToTable("Accounts");

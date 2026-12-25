@@ -260,8 +260,8 @@ public static class AuthenticationServiceCollectionExtensions
         server.DisableSlidingRefreshTokenExpiration = true;
         server.RefreshTokenReuseLeeway = options.RefreshTokenReuseLeeway;
 
-        // A pushed request is stored, by anyone who names a client that may push: it lives just long enough to be used (D32).
-        server.RequestTokenLifetime = PushedAuthorizationLimits.RequestTokenLifetime;
+        // A pushed request is stored, by anyone who names a client that may push: it lives as long as a sign-in takes (D32).
+        server.RequestTokenLifetime = options.Par.RequestLifetime;
 
         // What a deployment switched off isn't served or advertised (D33). PAR is served only while some client may push.
         if (!options.Clients.Any(client => client.PushesAuthorization))
@@ -340,6 +340,11 @@ public static class AuthenticationServiceCollectionExtensions
                 failures.Add("Par:MaxParametersBytes must be between 1024 and 65536.");
             }
 
+            if (options.Par.RequestLifetime < TimeSpan.FromMinutes(1) || options.Par.RequestLifetime > TimeSpan.FromMinutes(15))
+            {
+                failures.Add("Par:RequestLifetime must be between 1 and 15 minutes.");
+            }
+
             // A grant switched off (Features) can't be one a client relies on: the client would fail at every request.
             var switchedOff = new (bool On, string GrantType, string Feature)[]
             {
@@ -380,6 +385,11 @@ public static class AuthenticationServiceCollectionExtensions
             failures.AddRange(options.Clients
                 .Where(client => client.SkipLoginPage && !(client.Providers is [var only] && only != Application.Federation.ClientProviders.Local))
                 .Select(client => $"Client '{client.ClientId}' can skip the login page (SkipLoginPage) only with exactly one provider that isn't '{Application.Federation.ClientProviders.Local}'."));
+
+            // The rate limits count longer names as an unknown client (ProtocolRateLimits).
+            failures.AddRange(options.Clients
+                .Where(client => client.ClientId is { Length: > Server.ProtocolRateLimits.MaxClientIdLength })
+                .Select(client => $"Client ids can be at most {Server.ProtocolRateLimits.MaxClientIdLength} characters."));
 
             failures.AddRange(options.Clients
                 .GroupBy(client => client.ClientId, StringComparer.Ordinal)

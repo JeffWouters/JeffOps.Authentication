@@ -334,6 +334,19 @@ public sealed class TenantOidcProviderTests : IAsyncDisposable
         _logs.Messages.ShouldNotContain(message => message.Contains(Contoso.ToString(), StringComparison.OrdinalIgnoreCase));
     }
 
+    [Fact]
+    public async Task With_the_module_off_no_provider_can_be_registered_but_the_list_stays()
+    {
+        await StartAsync(tenantOidc: false);
+        var admin = await AdministratorAsync("admin@contoso.com", Contoso);
+
+        (await _host.SendAsync(HttpMethod.Post, EnterpriseEndpointRouteBuilderExtensions.OidcProviderRoutes, admin, JsonContent.Create(ProviderData())))
+            .StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        (await _host.SendAsync(HttpMethod.Put, $"{EnterpriseEndpointRouteBuilderExtensions.OidcProviderRoutes}/{Guid.NewGuid()}", admin, JsonContent.Create(ProviderData())))
+            .StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        (await _host.SendAsync(HttpMethod.Get, EnterpriseEndpointRouteBuilderExtensions.OidcProviderRoutes, admin)).StatusCode.ShouldBe(HttpStatusCode.OK);
+    }
+
     /// <summary>Stores a provider of Contoso's directly, as a database a module was switched off on would hold.</summary>
     private sealed class StoreProvider(EnterpriseDbContext db) : IEnterpriseDatabaseInitializer
     {

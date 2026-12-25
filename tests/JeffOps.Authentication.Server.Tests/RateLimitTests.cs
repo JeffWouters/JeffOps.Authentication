@@ -1,6 +1,7 @@
 using System.Net;
 using JeffOps.Authentication.Abstractions.RateLimiting;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Time.Testing;
 
 namespace JeffOps.Authentication.Server.Tests;
@@ -11,7 +12,7 @@ public sealed class RateLimitTests
     [Fact]
     public async Task A_confidential_client_s_own_limit_counts_only_its_authenticated_requests()
     {
-        await using var host = await TokenServerHost.StartAsync(new() { ["JeffOps:RateLimiting:ProtocolPerClient:PermitLimit"] = "2" }, first: AddressFromHeader);
+        await using var host = await TokenServerHost.StartAsync(Limits(2), first: AddressFromHeader);
 
         // Someone else naming the client with a wrong secret uses up only their own address's permits, not the client's (D34).
         for (var i = 0; i < 2; i++)
@@ -64,7 +65,7 @@ public sealed class RateLimitTests
     {
         // OpenIddict doesn't authenticate clients at the authorize endpoint, so a Basic header there proves nothing: the
         // requests count per client and address, never in the client's own bucket, and are never left uncounted.
-        await using var host = await TokenServerHost.StartAsync(new() { ["JeffOps:RateLimiting:ProtocolPerClient:PermitLimit"] = "2" }, first: AddressFromHeader);
+        await using var host = await TokenServerHost.StartAsync(Limits(2), first: AddressFromHeader);
 
         for (var i = 0; i < 2; i++)
         {
@@ -86,7 +87,7 @@ public sealed class RateLimitTests
     [Fact]
     public async Task Credentials_on_an_endpoint_that_doesn_t_authenticate_clients_are_still_counted()
     {
-        await using var host = await TokenServerHost.StartAsync(new() { ["JeffOps:RateLimiting:ProtocolPerClient:PermitLimit"] = "2" }, first: AddressFromHeader);
+        await using var host = await TokenServerHost.StartAsync(Limits(2), first: AddressFromHeader);
 
         HttpRequestMessage UserInfo() => new(HttpMethod.Post, "connect/userinfo")
         {
@@ -105,10 +106,86 @@ public sealed class RateLimitTests
         (await SendFromAsync(host, "203.0.113.9", UserInfo())).ShouldBe(HttpStatusCode.TooManyRequests);
     }
 
-    private const string AddressHeader = "X-Test-Address";
+    [Fact]
+    public async Task A_megabyte_client_id_is_refused_and_adds_no_partition()
+    {
+        // Each name the server has no client for counts under one "unknown" partition per address (review HIGH-1).
+        await using var host = await TokenServerHost.StartAsync(first: AddressFromHeader);
+        var limiter = host.Services.GetRequiredService<RequestRateLimiter>();
+        (await SendFromAsync(host, "203.0.113.9", Token(new() { ["grant_type"] = "client_credentials", ["client_id"] = "nobody" })))
+            .ShouldBe(HttpStatusCode.BadRequest);
+        var partitions = limiter.PartitionCount;
+
+        for (var i = 0; i < 5; i++)
+        {
+            var huge = new string((char)('a' + i), 1024 * 1024);
+            (await SendFromAsync(host, "203.0.113.9", Token(new() { ["grant_type"] = "client_credentials", ["client_id"] = huge })))
+                .ShouldBeOneOf(HttpStatusCode.BadRequest, HttpStatusCode.TooManyRequests);
+        }
+
+        limiter.PartitionCount.ShouldBe(partitions);
+    }
+
+    [Fact]
+    public async Task The_client_and_address_limit_binds_below_the_address_limit()
+    {
+        var defaults = new RateLimitOptions();
+        defaults.ProtocolPerClientAddress.PermitLimit.ShouldBeLessThan(defaults.ProtocolPerAddress.PermitLimit);
+
+        await using var host = await TokenServerHost.StartAsync(new()
+        {
+            ["JeffOps:RateLimiting:ProtocolPerClientAddress:PermitLimit"] = "3",
+            ["JeffOps:RateLimiting:ProtocolPerAddress:PermitLimit"] = "10",
+        }, first: AddressFromHeader);
+
+        for (var i = 0; i < 3; i++)
+        {
+            (await SendFromAsync(host, "203.0.113.9", Authorize())).ShouldNotBe(HttpStatusCode.TooManyRequests, $"request {i}");
+        }
+
+        (await SendFromAsync(host, "203.0.113.9", Authorize())).ShouldBe(HttpStatusCode.TooManyRequests);
+        (await SendFromAsync(host, "203.0.113.9", Token(new() { ["grant_type"] = "client_credentials", ["client_id"] = TokenServerHost.ServiceClient, ["client_secret"] = TokenServerHost.ServiceSecret })))
+            .ShouldBe(HttpStatusCode.OK, "another client from the same address is still served");
+    }
+
+    [Fact]
+    public async Task What_a_public_client_stores_is_limited_from_all_addresses_together()
+    {
+        await using var host = await TokenServerHost.StartAsync(new()
+        {
+            ["JeffOps:RateLimiting:StoringPerPublicClient:PermitLimit"] = "3",
+            ["JeffOps:TokenServer:Clients:3:ClientId"] = "tv",
+            ["JeffOps:TokenServer:Clients:3:Kind"] = "Public",
+            ["JeffOps:TokenServer:Clients:3:GrantTypes:0"] = "urn:ietf:params:oauth:grant-type:device_code",
+            ["JeffOps:TokenServer:Clients:3:Scopes:0"] = "openid",
+        }, first: AddressFromHeader);
+
+        HttpRequestMessage Device() => new(HttpMethod.Post, "connect/device")
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["client_id"] = "tv", ["scope"] = "openid" }),
+        };
+
+        for (var i = 0; i < 3; i++)
+        {
+            (await SendFromAsync(host, $"203.0.113.{i}", Device())).ShouldBe(HttpStatusCode.OK, $"request {i}");
+        }
+
+        (await SendFromAsync(host, "198.51.100.7", Device())).ShouldBe(HttpStatusCode.TooManyRequests, "a new address, but the client's budget is used up");
+
+        host.Time.Advance(TimeSpan.FromMinutes(1));
+        (await SendFromAsync(host, "198.51.100.7", Device())).ShouldBe(HttpStatusCode.OK);
+    }
+
+    private static Dictionary<string, string?> Limits(int perClient) => new()
+    {
+        ["JeffOps:RateLimiting:ProtocolPerClient:PermitLimit"] = perClient.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        ["JeffOps:RateLimiting:ProtocolPerClientAddress:PermitLimit"] = perClient.ToString(System.Globalization.CultureInfo.InvariantCulture),
+    };
+
+    internal const string AddressHeader = "X-Test-Address";
 
     /// <summary>Takes the caller's address from <see cref="AddressHeader"/>, so a test can call from several addresses.</summary>
-    private static void AddressFromHeader(WebApplication app) => app.Use((context, next) =>
+    internal static void AddressFromHeader(IApplicationBuilder app) => app.Use((context, next) =>
     {
         if (context.Request.Headers.TryGetValue(AddressHeader, out var address))
         {
@@ -117,6 +194,16 @@ public sealed class RateLimitTests
 
         return next(context);
     });
+
+    /// <summary><see cref="AddressFromHeader"/> for hosts that take no first middleware.</summary>
+    internal sealed class AddressFromHeaderFilter : Microsoft.AspNetCore.Hosting.IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            AddressFromHeader(app);
+            next(app);
+        };
+    }
 
     private static HttpRequestMessage Token(Dictionary<string, string> form) =>
         new(HttpMethod.Post, "connect/token") { Content = new FormUrlEncodedContent(form) };

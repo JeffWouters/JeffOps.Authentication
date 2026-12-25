@@ -11,10 +11,14 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 - **Anonymous store growth** (D32). Pushed authorization requests, device and user codes, the OpenIddict client's state
   tokens (a sign-in at an upstream provider) and authorization codes are deleted every minute once expired longer than
   `TokenServer:ShortLivedRetention` (default 5 minutes, at most 1 hour) instead of after `PruneAfter` (14 days); refresh
-  and access tokens keep `PruneAfter`. A pushed request lives 90 seconds (was 1 hour), its parameters may add up to
+  and access tokens keep `PruneAfter`. A pushed request lives `TokenServer:Par:RequestLifetime` (default 10 minutes,
+  1–15; was 1 hour) so a sign-in with MFA still completes, its parameters may add up to
   `TokenServer:Par:MaxParametersBytes` (default 8,192, 1,024–65,536) and its `state` to `TokenServer:Par:MaxStateLength`
-  characters (default 512, 64–4,096; OpenIddict-based clients need about 2,048) (`invalid_request` above that). `signin/{provider}`, `account/login/discover` and
-  `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256 with 400.
+  characters (default 512, 64–4,096; OpenIddict-based clients need about 2,048) (`invalid_request` above that); the
+  parameters are counted in UTF-8 bytes, `state` in UTF-16 characters. An index on the tokens' (`Type`,
+  `ExpirationDate`) serves the sweep (SQL Server migration `TokenSweepIndex`). `signin/{provider}`, `account/login/discover` and
+  `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256: 400, or at `connect/authorize`
+  an `invalid_request` error for the client.
 - **PAR is opt-in per client** (`ClientDefinition.AllowPushedAuthorization`; `RequirePushedAuthorization` implies it).
   **Breaking:** a code-flow client no longer gets the PAR permission by default, and while no client may push,
   `connect/par` isn't served or advertised.
@@ -22,7 +26,14 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
   credentials it carries, so callers naming a public client can't lock out its users. A confidential client's own bucket
   counts in addition only at the endpoints where OpenIddict authenticates clients (token, introspection, revocation,
   PAR, device authorization), and only once a secret was checked or an assertion validated: a forged Basic header
-  elsewhere neither skips counting nor uses up the real client's permits. 429 answers are logged once per window and limit (event 8805,
+  elsewhere neither skips counting nor uses up the real client's permits. The client-and-address bucket has its own
+  limit, `ProtocolPerClientAddress` (300 a minute, below the 600 per address). A client id that isn't configured or is
+  longer than 200 characters counts as one unknown client, and email addresses over 256 characters share one partition
+  per address: a request can no longer make the limiter keep a key of its choosing (a megabyte-long `client_id` was one).
+  New budgets from all addresses together for what anonymous callers make the store keep: `StoringPerPublicClient` (60 a
+  minute, a public client's pushed and device requests) and `UpstreamSignIns` (300 a minute, plus 30 per address,
+  `signin/{provider}`); the arithmetic is in DESIGN.md §7.3.2.
+- With a module switched off, its enterprise routes refuse registering a provider or creating a SCIM token (404). 429 answers are logged once per window and limit (event 8805,
   `rate_limit_refused`), not per request.
 
 ### Added

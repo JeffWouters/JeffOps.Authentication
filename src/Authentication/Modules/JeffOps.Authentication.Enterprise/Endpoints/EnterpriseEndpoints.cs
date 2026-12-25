@@ -49,6 +49,8 @@ public static class EnterpriseEndpointRouteBuilderExtensions
     /// </summary>
     public static IEndpointRouteBuilder MapJeffOpsEnterprise(this IEndpointRouteBuilder endpoints)
     {
+        // Registering a provider or creating a SCIM token of a feature that is switched off (D33) is refused as if the route
+        // didn't exist; listing and deleting stay, so what was set up before can still be seen and removed.
         ArgumentNullException.ThrowIfNull(endpoints);
         // Only access tokens issued for the token server's own APIs (the account audience), never a token meant for an API.
         const string tokenPolicy = JeffOps.Authentication.Application.AccountApi.PolicyName;
@@ -92,6 +94,7 @@ public static class EnterpriseEndpointRouteBuilderExtensions
             ToResult(await handler.HandleAsync(new ListScimTokensQuery(Caller(context)), context.RequestAborted).ConfigureAwait(false)));
         root.MapPost(ScimTokenRoutes, async (CreateScimTokenRequest request, HttpContext context, ICommandHandler<CreateScimTokenCommand, CreatedScimToken> handler) =>
             ToResult(await handler.HandleAsync(new CreateScimTokenCommand(Caller(context), request.Name, request.ExpiresAt), context.RequestAborted).ConfigureAwait(false)))
+            .WhenOn(features => features.Scim)
             .AddEndpointFilter<StepUpFilter>()
             .AddEndpointFilter(async (context, next) =>
             {
@@ -123,9 +126,11 @@ public static class EnterpriseEndpointRouteBuilderExtensions
             ToResult(await handler.HandleAsync(new ListTenantProvidersQuery(Caller(context)), context.RequestAborted).ConfigureAwait(false)));
         root.MapPost(ProviderRoutes, async (TenantProviderData request, HttpContext context, ICommandHandler<SaveTenantProviderCommand, TenantProviderDto> handler) =>
             ToResult(await handler.HandleAsync(new SaveTenantProviderCommand(Caller(context), null, request), context.RequestAborted).ConfigureAwait(false)))
+            .WhenOn(features => features.TenantSaml)
             .AddEndpointFilter<StepUpFilter>();
         root.MapPut(ProviderRoutes + "/{providerId:guid}", async (Guid providerId, TenantProviderData request, HttpContext context, ICommandHandler<SaveTenantProviderCommand, TenantProviderDto> handler) =>
             ToResult(await handler.HandleAsync(new SaveTenantProviderCommand(Caller(context), providerId, request), context.RequestAborted).ConfigureAwait(false)))
+            .WhenOn(features => features.TenantSaml)
             .AddEndpointFilter<StepUpFilter>();
         root.MapDelete(ProviderRoutes + "/{providerId:guid}", async (Guid providerId, HttpContext context, ICommandHandler<DeleteTenantProviderCommand> handler) =>
         {
@@ -137,9 +142,11 @@ public static class EnterpriseEndpointRouteBuilderExtensions
             ToResult(await handler.HandleAsync(new ListTenantOidcProvidersQuery(Caller(context)), context.RequestAborted).ConfigureAwait(false)));
         root.MapPost(OidcProviderRoutes, async (TenantOidcProviderData request, HttpContext context, ICommandHandler<SaveTenantOidcProviderCommand, TenantOidcProviderDto> handler) =>
             ToResult(await handler.HandleAsync(new SaveTenantOidcProviderCommand(Caller(context), null, request), context.RequestAborted).ConfigureAwait(false)))
+            .WhenOn(features => features.TenantOidc)
             .AddEndpointFilter<StepUpFilter>();
         root.MapPut(OidcProviderRoutes + "/{providerId:guid}", async (Guid providerId, TenantOidcProviderData request, HttpContext context, ICommandHandler<SaveTenantOidcProviderCommand, TenantOidcProviderDto> handler) =>
             ToResult(await handler.HandleAsync(new SaveTenantOidcProviderCommand(Caller(context), providerId, request), context.RequestAborted).ConfigureAwait(false)))
+            .WhenOn(features => features.TenantOidc)
             .AddEndpointFilter<StepUpFilter>();
         root.MapDelete(OidcProviderRoutes + "/{providerId:guid}", async (Guid providerId, HttpContext context, ICommandHandler<DeleteTenantOidcProviderCommand> handler) =>
         {
@@ -173,6 +180,13 @@ public static class EnterpriseEndpointRouteBuilderExtensions
 
         return endpoints;
     }
+
+    /// <summary>Answers 404 while the feature <paramref name="on"/> picks is switched off (TokenServer:Features).</summary>
+    private static RouteHandlerBuilder WhenOn(this RouteHandlerBuilder builder, Func<JeffOps.Authentication.Application.TokenServerFeatures, bool> on) =>
+        builder.AddEndpointFilter(async (context, next) =>
+            on(context.HttpContext.RequestServices.GetRequiredService<IOptions<JeffOps.Authentication.Application.TokenServerOptions>>().Value.Features)
+                ? await next(context).ConfigureAwait(false)
+                : TypedResults.NotFound());
 
     private static EnterpriseCaller Caller(HttpContext context)
     {

@@ -11,15 +11,12 @@ namespace JeffOps.Authentication.Infrastructure.Server;
 /// <summary>
 /// Bounds on what a pushed authorization request (RFC 9126) may store (docs/DESIGN.md D32). Its parameters are kept in the
 /// token store until the request is used or expires, and whoever names a client that may push can push: so the parameters
-/// together and <c>state</c> are bounded (<see cref="PushedAuthorizationOptions"/>, 8 KB and 512 characters by default), and the
-/// stored request lives <see cref="RequestTokenLifetime"/>. Larger requests are refused with <c>invalid_request</c> before
-/// anything is stored.
+/// together (UTF-8 bytes) and <c>state</c> (UTF-16 characters) are bounded (<see cref="PushedAuthorizationOptions"/>, 8 KB and
+/// 512 characters by default), and the stored request lives <see cref="PushedAuthorizationOptions.RequestLifetime"/>. Larger
+/// requests are refused with <c>invalid_request</c> before anything is stored.
 /// </summary>
 internal static class PushedAuthorizationLimits
 {
-    /// <summary>How long a pushed request can be used (its <c>request_uri</c>'s <c>expires_in</c>).</summary>
-    public static readonly TimeSpan RequestTokenLifetime = TimeSpan.FromSeconds(90);
-
     public static void Register(OpenIddictServerBuilder server) =>
         server.AddEventHandler<OpenIddictServerEvents.ValidatePushedAuthorizationRequestContext>(handler => handler
             .UseInlineHandler(context =>

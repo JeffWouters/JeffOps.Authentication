@@ -72,6 +72,39 @@ public sealed class FederationTests
             cookieSignIn: true);
     }
 
+    [Fact]
+    public async Task Sign_ins_started_upstream_are_limited_per_address_and_in_all()
+    {
+        // Each challenge stores the sign-in's state: bounded per address, and from all addresses together (D34).
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(
+            upstream,
+            new()
+            {
+                ["JeffOps:TokenServer:Federation:OpenRegistration"] = "true",
+                ["JeffOps:RateLimiting:UpstreamSignInsPerAddress:PermitLimit"] = "2",
+                ["JeffOps:RateLimiting:UpstreamSignIns:PermitLimit"] = "3",
+            },
+            configure: builder => builder.Services.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter, RateLimitTests.AddressFromHeaderFilter>());
+
+        async Task<HttpStatusCode> StartFromAsync(string address)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "signin/upstream?returnUrl=%2F");
+            request.Headers.Add(RateLimitTests.AddressHeader, address);
+            using var response = await downstream.Client.SendAsync(request, TestContext.Current.CancellationToken);
+            return response.StatusCode;
+        }
+
+        (await StartFromAsync("203.0.113.1")).ShouldBe(HttpStatusCode.Redirect);
+        (await StartFromAsync("203.0.113.1")).ShouldBe(HttpStatusCode.Redirect);
+        (await StartFromAsync("203.0.113.1")).ShouldBe(HttpStatusCode.TooManyRequests, "per address");
+        (await StartFromAsync("203.0.113.2")).ShouldBe(HttpStatusCode.Redirect);
+        (await StartFromAsync("203.0.113.3")).ShouldBe(HttpStatusCode.TooManyRequests, "all addresses together");
+
+        downstream.Time.Advance(TimeSpan.FromMinutes(1));
+        (await StartFromAsync("203.0.113.3")).ShouldBe(HttpStatusCode.Redirect);
+    }
+
     /// <summary>Plays the browser: follows the redirects between the two servers, carrying each one's cookies.</summary>
     private static async Task<HttpResponseMessage> SignInThroughUpstreamAsync(TokenServerHost downstream, TokenServerHost upstream, Browser browser, Guid upstreamAccount, string returnUrl = "/done")
     {

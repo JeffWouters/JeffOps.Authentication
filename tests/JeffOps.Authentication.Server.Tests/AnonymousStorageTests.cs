@@ -52,7 +52,7 @@ public sealed class AnonymousStorageTests
     }
 
     [Fact]
-    public async Task A_pushed_request_lives_90_seconds_and_a_live_one_is_kept()
+    public async Task A_pushed_request_lives_10_minutes_and_a_live_one_is_kept()
     {
         await using var host = await StartAsync();
         var ct = TestContext.Current.CancellationToken;
@@ -60,7 +60,7 @@ public sealed class AnonymousStorageTests
 
         using var pushed = await host.Client.PostAsync(new Uri("connect/par", UriKind.Relative), PushedRequest(), ct);
         var body = JsonDocument.Parse(await pushed.Content.ReadAsStringAsync(ct)).RootElement;
-        body.GetProperty("expires_in").GetInt32().ShouldBeLessThanOrEqualTo(90);
+        body.GetProperty("expires_in").GetInt32().ShouldBeInRange(9 * 60, 10 * 60);
 
         // Not expired yet: the sweep keeps it.
         await host.Services.GetServices<IHostedService>().OfType<StoreMaintenance>().Single().SweepAsync(ct);
@@ -146,11 +146,62 @@ public sealed class AnonymousStorageTests
         string Authorize(string extra) =>
             $"connect/authorize?client_id={Spa}&response_type=code&redirect_uri={Uri.EscapeDataString(SpaRedirect)}&scope=openid&code_challenge={challenge}&code_challenge_method=S256{extra}";
 
-        (await host.Client.GetAsync(new Uri(Authorize($"&login_hint={new string('h', 257)}"), UriKind.Relative), ct)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
-        (await host.Client.GetAsync(new Uri(Authorize($"&state={new string('s', 3 * 1024)}"), UriKind.Relative), ct)).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        // An OAuth error, back to the client: not a page of this server's.
+        foreach (var tooLong in new[] { $"&login_hint={new string('h', 257)}", $"&state={new string('s', 3 * 1024)}" })
+        {
+            using var refused = await host.Client.GetAsync(new Uri(Authorize(tooLong), UriKind.Relative), ct);
+            refused.StatusCode.ShouldBe(HttpStatusCode.Redirect);
+            refused.Headers.Location!.GetLeftPart(UriPartial.Path).ShouldBe(SpaRedirect);
+            refused.Headers.Location.Query.ShouldContain("error=invalid_request");
+        }
 
         // Within the bounds, nobody signed in: off to sign in, as before.
         (await host.Client.GetAsync(new Uri(Authorize($"&state=xyz&login_hint={new string('h', 256)}"), UriKind.Relative), ct)).StatusCode.ShouldBe(HttpStatusCode.Redirect);
+    }
+
+    [Fact]
+    public async Task A_pushed_sign_in_that_takes_two_minutes_still_completes()
+    {
+        // The browser comes back to connect/authorize?request_uri=… only once the user has signed in, MFA included.
+        await using var host = await StartAsync();
+        var ct = TestContext.Current.CancellationToken;
+        var verifier = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var challenge = Convert.ToBase64String(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+        using var pushed = await host.Client.PostAsync(new Uri("connect/par", UriKind.Relative), new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["client_id"] = Spa,
+            ["response_type"] = "code",
+            ["redirect_uri"] = SpaRedirect,
+            ["scope"] = "openid",
+            ["code_challenge"] = challenge,
+            ["code_challenge_method"] = "S256",
+            ["state"] = "xyz",
+        }), ct);
+        pushed.StatusCode.ShouldBe(HttpStatusCode.Created, await pushed.Content.ReadAsStringAsync(ct));
+        var requestUri = JsonDocument.Parse(await pushed.Content.ReadAsStringAsync(ct)).RootElement.GetProperty("request_uri").GetString()!;
+
+        var account = await host.CreateAccountAsync("par@example.test");
+        host.Time.Advance(TimeSpan.FromMinutes(2));
+
+        using var authorize = new HttpRequestMessage(HttpMethod.Get, $"connect/authorize?client_id={Spa}&request_uri={Uri.EscapeDataString(requestUri)}");
+        authorize.Headers.Add(HeaderSignIn.Header, $"{account.Id}|pwd,mfa|{host.Time.GetUtcNow().ToUnixTimeSeconds()}");
+        using var answer = await host.Client.SendAsync(authorize, ct);
+        answer.StatusCode.ShouldBe(HttpStatusCode.Redirect, await answer.Content.ReadAsStringAsync(ct));
+        var location = answer.Headers.Location!;
+        location.GetLeftPart(UriPartial.Path).ShouldBe(SpaRedirect);
+        var code = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(location.Query)["code"].ToString();
+        code.ShouldNotBeNullOrEmpty();
+
+        var tokens = await host.TokenAsync(new()
+        {
+            ["grant_type"] = "authorization_code",
+            ["code"] = code,
+            ["redirect_uri"] = SpaRedirect,
+            ["code_verifier"] = verifier,
+            ["client_id"] = Spa,
+        });
+        tokens.Status.ShouldBe(HttpStatusCode.OK);
     }
 
     [Fact]
@@ -179,6 +230,8 @@ public sealed class AnonymousStorageTests
     [InlineData("MaxStateLength", "4097")]
     [InlineData("MaxParametersBytes", "1023")]
     [InlineData("MaxParametersBytes", "65537")]
+    [InlineData("RequestLifetime", "00:00:59")]
+    [InlineData("RequestLifetime", "00:15:01")]
     public async Task The_pushed_request_caps_are_bounded(string setting, string value)
     {
         var failure = await Should.ThrowAsync<Microsoft.Extensions.Options.OptionsValidationException>(() =>
