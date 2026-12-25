@@ -20,6 +20,11 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
   `signin/{provider}`, `account/login/discover` and
   `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256: 400, or at `connect/authorize`
   an `invalid_request` error for the client.
+- **Back-channel logout** (AUTHN-10): only clients holding a token of the account that hasn't expired are told; a
+  client that can't be reached, or answers 5xx, 408 or 429, is tried again after 5, 10, 20, 30, 60 and 60 seconds,
+  independent of the request (in memory: a restart drops waiting retries; event 8823 when giving up, 8824 when over
+  1,000 wait); every attempt carries a new logout token that expires after 2 minutes (was 1 hour); a refresh token used
+  again after the reuse leeway tells the clients that its session ended.
 - **Key Vault rotation: publish first, sign later** (AUTHN-9). The provider publishes the two newest enabled versions
   of the key (also right after a restart) and a new version signs only `KeyVault:ActivationDelay` (default 1 hour, at
   least twice the check interval) after Key Vault created it; until then the version before it signs. A disabled

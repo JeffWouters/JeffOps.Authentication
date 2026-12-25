@@ -170,6 +170,17 @@ public static class AuthenticationServiceCollectionExtensions
                         return default;
                     })
                     .SetOrder(int.MinValue + 100_000));
+                // A refresh token used again after the leeway: OpenIddict revokes its chain; the clients are told (AUTHN-10).
+                server.AddEventHandler<OpenIddictServerEvents.ValidateTokenContext>(handler => handler
+                    .UseInlineHandler(async context =>
+                    {
+                        if (context.Principal is { } principal
+                            && Microsoft.AspNetCore.OpenIddictServerAspNetCoreHelpers.GetHttpRequest(context.Transaction)?.HttpContext.RequestServices is { } requestServices)
+                        {
+                            await requestServices.GetRequiredService<RefreshTokenReuse>().CheckAsync(principal, context.CancellationToken).ConfigureAwait(false);
+                        }
+                    })
+                    .SetOrder(OpenIddictServerHandlers.Protection.ValidateTokenEntry.Descriptor.Order - 1));
                 server.AddEventHandler<OpenIddictServerEvents.GenerateTokenContext>(handler => handler
                     .UseInlineHandler(context =>
                     {
@@ -241,6 +252,9 @@ public static class AuthenticationServiceCollectionExtensions
         services.AddSingleton<IOptionsChangeTokenSource<OpenIddict.Validation.OpenIddictValidationOptions>, KeysChangeTokenSource<OpenIddict.Validation.OpenIddictValidationOptions>>();
 
         services.AddHttpClient(BackchannelLogoutNotifier.HttpClientName);
+        services.TryAddSingleton<BackchannelLogoutSender>();
+        services.AddHostedService(provider => provider.GetRequiredService<BackchannelLogoutSender>());
+        services.TryAddScoped<RefreshTokenReuse>();
         services.AddHttpClient(ExternalTokenValidator.HttpClientName);
         services.TryAddSingleton<Application.Features.Grants.WorkloadIdentity.IExternalTokenValidator, ExternalTokenValidator>();
         services.AddDomainEventHandler<BackchannelLogoutNotifier>();
