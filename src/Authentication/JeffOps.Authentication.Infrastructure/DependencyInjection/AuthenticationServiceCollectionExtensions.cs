@@ -72,7 +72,16 @@ public static class AuthenticationServiceCollectionExtensions
             .Bind(configuration.GetSection(TokenServerOptions.SectionName))
             .ValidateOnStart();
         services.AddSingleton<IValidateOptions<TokenServerOptions>, TokenServerOptionsValidator>();
-        services.AddOptions<SigningKeyOptions>().Bind(configuration.GetSection(SigningKeyOptions.SectionName));
+        services.AddOptions<SigningKeyOptions>().Bind(configuration.GetSection(SigningKeyOptions.SectionName))
+            // A replaced key must outlive every token it signed or encrypted (refresh tokens live as long as their session),
+            // and a new one must wait until every instance has checked at least once.
+            .Validate<IOptions<TokenServerOptions>>(
+                (keys, server) => keys.Overlap > server.Value.LongestSessionLifetime,
+                "SigningKeys:Overlap must be longer than the longest session lifetime: a refresh token encrypted with a retired key can't be read.")
+            .Validate(
+                keys => keys.CheckInterval > TimeSpan.Zero && keys.ActivationDelay > keys.CheckInterval,
+                "SigningKeys:ActivationDelay must be longer than SigningKeys:CheckInterval, so every instance loads a new key before it is used.")
+            .ValidateOnStart();
         services.AddOptions<Application.Federation.FederationOptions>().Bind(configuration.GetSection(Application.Federation.FederationOptions.SectionName));
 
         services.AddJeffOpsAuthenticationApplication();

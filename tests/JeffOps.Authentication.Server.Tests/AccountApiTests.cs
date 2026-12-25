@@ -274,6 +274,15 @@ public sealed class StartupTests
         exception.Message.ShouldContain(TokenServerHost.ServiceClient);
     }
 
+    [Theory]
+    [InlineData("JeffOps:TokenServer:SigningKeys:Overlap", "04:00:00", "Overlap")]
+    [InlineData("JeffOps:TokenServer:SigningKeys:ActivationDelay", "00:30:00", "ActivationDelay")]
+    public async Task Key_timings_that_would_lose_tokens_fail_startup(string setting, string value, string named)
+    {
+        var exception = await Should.ThrowAsync<Microsoft.Extensions.Options.OptionsValidationException>(() => TokenServerHost.StartAsync(new() { [setting] = value }));
+        exception.Message.ShouldContain(named);
+    }
+
     [Fact]
     public async Task The_account_scope_and_audience_are_reserved() =>
         await Should.ThrowAsync<Microsoft.Extensions.Options.OptionsValidationException>(() => TokenServerHost.StartAsync(new()
