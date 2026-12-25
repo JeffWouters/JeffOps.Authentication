@@ -2,20 +2,30 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Net.Http.Headers;
 
 namespace JeffOps.Security.AspNetCore;
 
 /// <summary>
-/// Reads a form request's form up front and answers one that can't be read (over the field, key or value limits, a body
-/// over the size limit, a body cut off) with 400, or the status the server gave it (413), instead of letting it surface
-/// as an unhandled exception further on: a 500 with a stack trace of several kilobytes in the log for every anonymous
-/// request. Logged as one line at Debug, without the exception. Only the read is guarded; whatever runs after it fails
-/// as it would without this middleware.
+/// Reads a URL-encoded form (<c>application/x-www-form-urlencoded</c>) up front and answers one that can't be read (over
+/// the field, key or value limits, a body over the size limit, a body cut off) with 400, or the status the server gave it
+/// (413), instead of letting it surface as an unhandled exception further on: a 500 with a stack trace of several
+/// kilobytes in the log for every anonymous request. Logged as one line at Debug, without the exception. Only the read
+/// is guarded; whatever runs after it fails as it would without this middleware.
 /// </summary>
 /// <remarks>
+/// <para>
+/// Multipart bodies are not read here: an endpoint may stream them section by section. A host that takes no uploads keeps
+/// them small with <c>FormOptions.MultipartBodyLengthLimit</c> and the server's request body limit.
+/// </para>
+/// <para>
+/// Refusals are cheap but not free: they are limited only by a rate limiter in front of this middleware (a global
+/// per-address limiter, <c>UseRateLimiter</c>). A host without one sets no limit on them.
+/// </para>
+/// <para>
 /// Not part of <see cref="SecurityServiceCollectionExtensions.UseJeffOpsSecurity"/>: reading the form consumes the body,
-/// so a host that forwards or streams request bodies (a BFF's API proxy, YARP, multipart uploads read section by section)
-/// must not run it in front of those routes.
+/// so a host that forwards request bodies (a BFF's API proxy, YARP) must not run it in front of those routes.
+/// </para>
 /// </remarks>
 public static partial class MalformedFormExtensions
 {
@@ -30,7 +40,7 @@ public static partial class MalformedFormExtensions
         var logger = app.ApplicationServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(MalformedFormExtensions).FullName!);
         return app.Use(async (context, next) =>
         {
-            if (context.Request.HasFormContentType)
+            if (IsUrlEncodedForm(context.Request))
             {
                 switch (await ReadFormAsync(context).ConfigureAwait(false))
                 {
@@ -76,6 +86,10 @@ public static partial class MalformedFormExtensions
             return StatusCodes.Status400BadRequest;
         }
     }
+
+    private static bool IsUrlEncodedForm(HttpRequest request) =>
+        MediaTypeHeaderValue.TryParse(request.ContentType, out var type)
+        && type.MediaType.Equals("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The client went away while its form was read: nothing to answer.</summary>
     internal const int Aborted = 0;

@@ -63,6 +63,7 @@ builder.Services.AddAuthentication()
 var app = builder.Build();
 
 app.UseJeffOpsSecurity();
+app.UseJeffOpsMalformedForms();      // unreadable form → 400, not a 500 with a stack trace; after UseRateLimiter if you have one
 app.UseAuthentication();
 app.UseAuthorization();
 app.UseAntiforgery();

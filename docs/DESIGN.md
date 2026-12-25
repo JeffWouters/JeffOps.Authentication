@@ -345,6 +345,7 @@ builder.Services
 var app = builder.Build();
 
 app.UseJeffOpsSecurity();
+app.UseJeffOpsMalformedForms();   // unreadable form → 400; not in front of routes that forward bodies
 app.MapJeffOpsAuthentication();
 app.MapJeffOpsLocalAccounts();
 app.Run();

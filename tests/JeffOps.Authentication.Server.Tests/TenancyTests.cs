@@ -11,6 +11,7 @@ using JeffOps.Authentication.SharedKernel.Handlers;
 using JeffOps.Authentication.Tenancy.Endpoints;
 using JeffOps.Authentication.Tenancy.Infrastructure;
 using JeffOps.Authentication.Tests.Shared;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace JeffOps.Authentication.Server.Tests;
@@ -188,6 +189,20 @@ public sealed class TenancyTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task The_invitation_page_s_sign_in_returns_to_the_encoded_page_under_the_path_base()
+    {
+        await StartAsync(first: app =>
+        {
+            app.UsePathBase("/auth");
+            app.UseRouting();
+        });
+
+        var page = await _host.Client.GetAsync(new Uri("auth/invitations/caf%C3%A9", UriKind.Relative), TestContext.Current.CancellationToken);
+
+        page.StatusCode.ShouldBe(HttpStatusCode.Redirect);
+        TokenServerHost.QueryValue(new Uri(new Uri("https://localhost/"), page.Headers.Location!), "returnUrl").ShouldBe("/auth/invitations/caf%C3%A9");
+    }
+    [Fact]
     public async Task A_products_backend_signs_up_a_tenant_for_its_new_customer_with_the_signup_permission()
     {
         await StartAsync(new()
@@ -264,7 +279,7 @@ public sealed class TenancyTests : IAsyncDisposable
 
     // ---- Helpers -------------------------------------------------------------------------------------------------------
 
-    private async Task StartAsync(Dictionary<string, string?>? extra = null)
+    private async Task StartAsync(Dictionary<string, string?>? extra = null, Action<Microsoft.AspNetCore.Builder.WebApplication>? first = null)
     {
         var settings = new Dictionary<string, string?>
         {
@@ -287,7 +302,8 @@ public sealed class TenancyTests : IAsyncDisposable
                 builder.Services.AddScoped<ITenantProviderDirectory>(provider => provider.GetRequiredService<FakeTenantProviders>());
                 new AuthenticationBuilder(builder.Services, builder.Configuration).AddTenancy().UseTestDatabase(_database);
             },
-            map: app => app.MapJeffOpsTenancy());
+            map: app => app.MapJeffOpsTenancy(),
+            first: first);
     }
 
     /// <summary>The configured operator, signed in through Entra from the platform's directory, stepped up.</summary>

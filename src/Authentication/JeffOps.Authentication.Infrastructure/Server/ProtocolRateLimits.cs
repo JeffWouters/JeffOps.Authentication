@@ -29,16 +29,12 @@ internal static class ProtocolRateLimits
 
                 var services = http.HttpContext.RequestServices;
                 var options = services.GetRequiredService<IOptions<RateLimitOptions>>().Value;
-                if (!options.Enabled)
-                {
-                    return;
-                }
-
                 var limiter = services.GetRequiredService<RequestRateLimiter>();
                 var response = http.HttpContext.Response;
 
                 // The address first, before the body is read: a malformed request costs a permit like any other.
-                if (!limiter.TryAcquire(options.ProtocolPerAddress, RateLimitPartitions.For("protocol-address", http.HttpContext.Connection.RemoteIpAddress?.ToString()), out var wait))
+                var wait = TimeSpan.Zero;
+                if (options.Enabled && !limiter.TryAcquire(options.ProtocolPerAddress, RateLimitPartitions.For("protocol-address", http.HttpContext.Connection.RemoteIpAddress?.ToString()), out wait))
                 {
                     await TooManyAsync(response, wait).ConfigureAwait(false);
                     context.HandleRequest();
@@ -46,7 +42,8 @@ internal static class ProtocolRateLimits
                 }
 
                 // A form that can't be read (over the field, key or value limits, too large, cut off) is the client's
-                // mistake, answered as such. Unhandled, it is a 500 with a stack trace in the log for every request.
+                // mistake, answered as such, with the limits on or off. Unhandled, it is a 500 with a stack trace in the
+                // log for every request.
                 var (form, unreadable) = await ReadFormAsync(http).ConfigureAwait(false);
                 if (unreadable == Aborted)
                 {
@@ -66,7 +63,8 @@ internal static class ProtocolRateLimits
                     return;
                 }
 
-                if (ClientIdOf(http, form) is not { } clientId
+                if (!options.Enabled
+                    || ClientIdOf(http, form) is not { } clientId
                     || limiter.TryAcquire(options.ProtocolPerClient, RateLimitPartitions.For("protocol-client", clientId), out wait))
                 {
                     return;

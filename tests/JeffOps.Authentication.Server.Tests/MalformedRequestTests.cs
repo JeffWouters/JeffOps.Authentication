@@ -1,6 +1,9 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -115,6 +118,64 @@ public sealed class MalformedRequestTests
         logs.Errors.ShouldBeEmpty();
     }
 
+    [Fact]
+    public async Task Malformed_forms_behind_the_host_s_rate_limiter_are_limited_too()
+    {
+        // As Authn runs it: a global per-address limiter, then the malformed-form middleware; the protocol limits stay high.
+        var logs = new LevelledLogs();
+        await using var host = await StartAsync(
+            logs,
+            malformedForms: true,
+            configure: builder => builder.Services.AddRateLimiter(options =>
+            {
+                options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+                options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context => RateLimitPartition.GetFixedWindowLimiter(
+                    context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                    _ => new FixedWindowRateLimiterOptions { PermitLimit = 3, Window = TimeSpan.FromHours(1), QueueLimit = 0 }));
+            }),
+            first: app => app.UseRateLimiter());
+
+        (await PostFiveMalformedAsync(host)).ShouldBe([HttpStatusCode.BadRequest, HttpStatusCode.BadRequest, HttpStatusCode.BadRequest, HttpStatusCode.TooManyRequests, HttpStatusCode.TooManyRequests]);
+        logs.Errors.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_malformed_form_is_refused_with_the_protocol_rate_limits_off_and_no_middleware() =>
+        await AssertRefusedAsync("connect/token", Form(TooManyFields), malformedForms: false, new() { ["JeffOps:RateLimiting:Enabled"] = "false" });
+
+    [Fact]
+    public async Task A_client_with_basic_credentials_still_counts_against_its_own_limit()
+    {
+        var logs = new LevelledLogs();
+        await using var host = await StartAsync(logs, extra: new() { ["JeffOps:RateLimiting:ProtocolPerClient:PermitLimit"] = "2" });
+
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 0; i < 3; i++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "connect/token")
+            {
+                Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["grant_type"] = "client_credentials", ["scope"] = "api" }),
+            };
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
+                "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"{TokenServerHost.ServiceClient}:{TokenServerHost.ServiceSecret}")));
+            statuses.Add((await host.Client.SendAsync(request, TestContext.Current.CancellationToken)).StatusCode);
+        }
+
+        statuses.ShouldBe([HttpStatusCode.OK, HttpStatusCode.OK, HttpStatusCode.TooManyRequests]);
+    }
+
+    private static async Task<List<HttpStatusCode>> PostFiveMalformedAsync(TokenServerHost host)
+    {
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 0; i < 5; i++)
+        {
+            using var content = Form(TooManyFields);
+            statuses.Add((await host.Client.PostAsync(new Uri("connect/token", UriKind.Relative), content, TestContext.Current.CancellationToken)).StatusCode);
+        }
+
+        return statuses;
+    }
+
     private static StringContent Form(string body) => new(body, Encoding.ASCII, "application/x-www-form-urlencoded");
 
     /// <summary>A multipart body that ends in the middle of its only part: no closing boundary.</summary>
@@ -140,7 +201,12 @@ public sealed class MalformedRequestTests
         logs.WithException.ShouldBeEmpty();
     }
 
-    private static Task<TokenServerHost> StartAsync(LevelledLogs logs, bool malformedForms = true, Dictionary<string, string?>? extra = null) =>
+    private static Task<TokenServerHost> StartAsync(
+        LevelledLogs logs,
+        bool malformedForms = true,
+        Dictionary<string, string?>? extra = null,
+        Action<WebApplicationBuilder>? configure = null,
+        Action<WebApplication>? first = null) =>
         TokenServerHost.StartAsync(
             new Dictionary<string, string?>(extra ?? [])
             {
@@ -154,8 +220,10 @@ public sealed class MalformedRequestTests
             {
                 builder.Logging.SetMinimumLevel(LogLevel.Debug);
                 builder.Services.AddSingleton<ILoggerProvider>(logs);
+                configure?.Invoke(builder);
             },
-            malformedForms: malformedForms);
+            malformedForms: malformedForms,
+            first: first);
     /// <summary>Every log row with its level and whether it carries an exception.</summary>
     private sealed class LevelledLogs : ILoggerProvider
     {

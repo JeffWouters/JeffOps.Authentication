@@ -44,16 +44,83 @@ public sealed class MalformedFormTests
     }
 
     [Fact]
-    public async Task A_cut_off_multipart_body_is_refused_without_an_error()
+    public async Task A_multipart_body_is_left_to_the_endpoint()
+    {
+        // An endpoint may stream multipart section by section, so it isn't read up front: the endpoint's own read fails.
+        await using var app = await StartAsync(new LevelledLogs());
+
+        await Should.ThrowAsync<IOException>(() => PostAsync(app, "/form", TruncatedMultipart()));
+    }
+
+    [Fact]
+    public async Task A_client_that_goes_away_mid_form_gets_no_answer_and_leaves_no_error()
     {
         var logs = new LevelledLogs();
         await using var app = await StartAsync(logs);
+        using var client = app.GetTestClient();
+        using var gone = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using var content = new StreamContent(new StallingStream("a=1&b=", gone));
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-www-form-urlencoded");
 
-        var response = await PostAsync(app, "/form", TruncatedMultipart());
+        // The body stalls after a few bytes and the client gives up.
+        await Should.ThrowAsync<OperationCanceledException>(() => client.PostAsync(new Uri("/form", UriKind.Relative), content, gone.Token));
 
-        response.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
-        ShouldCarrySecurityHeaders(response, https: true);
+        // The middleware notices on the server side, logs one Debug line, and answers nothing.
+        for (var i = 0; i < 100 && !logs.Has(9402); i++)
+        {
+            await Task.Delay(50, TestContext.Current.CancellationToken);
+        }
+
+        logs.Has(9402).ShouldBeTrue("the aborted read is logged at Debug");
+        logs.Has(9401).ShouldBeFalse("no refusal (400) for a client that went away");
         logs.WarningsOrExceptions.ShouldBeEmpty();
+    }
+
+    /// <summary>Gives its text, then cancels the client's request and never ends.</summary>
+    private sealed class StallingStream(string text, CancellationTokenSource gone) : Stream
+    {
+        private readonly byte[] _bytes = Encoding.ASCII.GetBytes(text);
+        private int _position;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => _position; set => throw new NotSupportedException(); }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_position < _bytes.Length)
+            {
+                var count = Math.Min(buffer.Length, _bytes.Length - _position);
+                _bytes.AsMemory(_position, count).CopyTo(buffer);
+                _position += count;
+                return count;
+            }
+
+            await gone.CancelAsync();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     [Fact]
@@ -195,7 +262,9 @@ public sealed class MalformedFormTests
 
     private sealed class LevelledLogs : ILoggerProvider
     {
-        private readonly ConcurrentQueue<(string Category, LogLevel Level, Exception? Exception)> _entries = new();
+        private readonly ConcurrentQueue<(string Category, LogLevel Level, int EventId, Exception? Exception)> _entries = new();
+
+        public bool Has(int eventId) => _entries.Any(entry => entry.EventId == eventId);
 
         public IReadOnlyList<string> WarningsOrExceptions =>
             [.. _entries.Where(entry => entry.Level >= LogLevel.Warning || (entry.Exception is not null && entry.Level >= LogLevel.Information)).Select(entry => $"{entry.Category} {entry.Level} {entry.Exception?.GetType().Name}")];
@@ -206,7 +275,7 @@ public sealed class MalformedFormTests
         {
         }
 
-        private sealed class Logger(string category, ConcurrentQueue<(string, LogLevel, Exception?)> entries) : ILogger
+        private sealed class Logger(string category, ConcurrentQueue<(string, LogLevel, int, Exception?)> entries) : ILogger
         {
             public IDisposable? BeginScope<TState>(TState state)
                 where TState : notnull => null;
@@ -214,7 +283,7 @@ public sealed class MalformedFormTests
             public bool IsEnabled(LogLevel logLevel) => true;
 
             public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
-                entries.Enqueue((category, logLevel, exception));
+                entries.Enqueue((category, logLevel, eventId.Id, exception));
         }
     }
 }
