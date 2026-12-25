@@ -20,6 +20,11 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
   `signin/{provider}`, `account/login/discover` and
   `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256: 400, or at `connect/authorize`
   an `invalid_request` error for the client.
+- **Key Vault rotation: publish first, sign later** (AUTHN-9). The provider publishes the two newest enabled versions
+  of the key (also right after a restart) and a new version signs only `KeyVault:ActivationDelay` (default 1 hour, at
+  least twice the check interval) after Key Vault created it; until then the version before it signs. A disabled
+  version is dropped at the next check. `KeyVault:RefreshInterval` defaults to 5 minutes (was 1 hour). Event 8403 logs
+  a newly published version. The identity needs to list the key's versions (Key Vault Crypto User does).
 - **No unused database signing keys** (AUTHN-19): while another provider signs (Key Vault, a certificate), the database
   key store creates no signing key, rotation doesn't run, and signing keys left in the table are retired at start
   (event 8205).
