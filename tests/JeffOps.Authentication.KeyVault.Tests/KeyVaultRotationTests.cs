@@ -74,12 +74,62 @@ public sealed class KeyVaultRotationTests
         Signer(provider).ShouldBe("v2");
     }
 
+    [Fact]
+    public void Versions_that_signed_within_the_overlap_stay_published_however_quickly_the_key_rotates()
+    {
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        using var vault = new FakeVault();
+        vault.Add("v1", clock.GetUtcNow().AddDays(-30));
+        vault.Add("v2", clock.GetUtcNow().AddHours(-2));
+        vault.Add("v3", clock.GetUtcNow());
+
+        var provider = Provider(vault, clock);
+
+        provider.GetSigningKeys().Select(key => key.KeyId).ShouldBe(["v3", "v2", "v1"], "v1 signed until an hour ago: its refresh tokens still live");
+        Signer(provider).ShouldBe("v2");
+
+        clock.Advance(Options().Overlap);
+        provider.Refresh();
+        provider.GetSigningKeys().Select(key => key.KeyId).ShouldBe(["v3", "v2"], "v2 stopped signing less than the overlap ago");
+    }
+
+    [Fact]
+    public void A_signer_before_its_activation_time_is_warned_about()
+    {
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        using var vault = new FakeVault();
+        vault.Add("v1", clock.GetUtcNow());
+        var logs = new Logs();
+
+        var provider = Provider(vault, clock, logs);
+        Signer(provider).ShouldBe("v1");
+
+        logs.Warnings.ShouldContain(message => message.Contains("v1", StringComparison.Ordinal) && message.Contains("before its activation time", StringComparison.Ordinal));
+    }
+
+    private sealed class Logs : Microsoft.Extensions.Logging.ILogger<KeyVaultKeyProvider>
+    {
+        public System.Collections.Concurrent.ConcurrentQueue<string> Warnings { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == Microsoft.Extensions.Logging.LogLevel.Warning)
+            {
+                Warnings.Enqueue(formatter(state, exception));
+            }
+        }
+    }
+
     private static KeyVaultSigningOptions Options() => new() { VaultUri = new Uri("https://vault.test"), KeyName = "token-signing" };
 
-    private static KeyVaultKeyProvider Provider(FakeVault vault, TimeProvider clock)
+    private static KeyVaultKeyProvider Provider(FakeVault vault, TimeProvider clock, Microsoft.Extensions.Logging.ILogger<KeyVaultKeyProvider>? logger = null)
     {
         var services = new ServiceCollection().AddSingleton<IKeyVersions>(vault).BuildServiceProvider();
-        var provider = new KeyVaultKeyProvider(Microsoft.Extensions.Options.Options.Create(Options()), services, clock, NullLogger<KeyVaultKeyProvider>.Instance);
+        var provider = new KeyVaultKeyProvider(Microsoft.Extensions.Options.Options.Create(Options()), services, clock, logger ?? NullLogger<KeyVaultKeyProvider>.Instance);
         lock (Clocks)
         {
             Clocks[provider] = clock;

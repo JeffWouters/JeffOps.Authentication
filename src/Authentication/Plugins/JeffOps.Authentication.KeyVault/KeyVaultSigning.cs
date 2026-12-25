@@ -38,6 +38,12 @@ public sealed class KeyVaultSigningOptions
     public TimeSpan ActivationDelay { get; set; } = TimeSpan.FromHours(1);
 
     /// <summary>
+    /// How long a version stays published after its successor started signing: longer than any token it signed lives (refresh
+    /// tokens: the longest session lifetime). Default: 7 days.
+    /// </summary>
+    public TimeSpan Overlap { get; set; } = TimeSpan.FromDays(7);
+
+    /// <summary>
     /// The client id of a user-assigned managed identity to reach the vault with, when no <see cref="TokenCredential"/> is
     /// registered. Null: the <c>AZURE_CLIENT_ID</c> setting (as Azure.Identity reads it), else the system-assigned identity.
     /// </summary>
@@ -63,6 +69,9 @@ public static class KeyVaultSigningExtensions
             .ValidateDataAnnotations()
             .Validate(settings => settings.RefreshInterval > TimeSpan.Zero && settings.ActivationDelay >= 2 * settings.RefreshInterval,
                 "KeyVault:ActivationDelay must be at least twice KeyVault:RefreshInterval, so every replica publishes a new version before it signs.")
+            .Validate<IOptions<Application.TokenServerOptions>>(
+                (settings, server) => settings.Overlap > server.Value.LongestSessionLifetime,
+                "KeyVault:Overlap must be longer than the longest session lifetime, so a version stays published while tokens it signed live.")
             .ValidateOnStart();
         builder.Services.AddSingleton<KeyVaultKeyProvider>();
         builder.Services.AddHostedService(provider => provider.GetRequiredService<KeyVaultKeyProvider>());
@@ -72,7 +81,7 @@ public static class KeyVaultSigningExtensions
 }
 
 /// <summary>
-/// Publishes the two newest enabled versions of the Key Vault key and signs remotely, publish first and sign later: a new
+/// Publishes the enabled versions of the Key Vault key that sign, will sign, or signed within the overlap, and signs remotely, publish first and sign later: a new
 /// version signs only <see cref="KeyVaultSigningOptions.ActivationDelay"/> after Key Vault created it, so every replica and
 /// every product's key-set cache has it before the first token it signs (AUTHN-9). Until then the version before it signs.
 /// </summary>
@@ -98,6 +107,7 @@ internal sealed partial class KeyVaultKeyProvider(
                 _keys = Load(previous: []);
                 _signer = Signer(_keys, time.GetUtcNow());
                 LogNewVersion(logger, _signer ?? string.Empty);
+                WarnIfEarly(_keys, _signer);
             }
 
             return _keys;
@@ -147,6 +157,7 @@ internal sealed partial class KeyVaultKeyProvider(
                 if (signer != _signer && signer is not null)
                 {
                     LogNewVersion(logger, signer);
+                    WarnIfEarly(latest, signer);
                 }
 
                 _keys = latest;
@@ -165,26 +176,47 @@ internal sealed partial class KeyVaultKeyProvider(
         (newestFirst.FirstOrDefault(key => key.ActivatesAt <= now) ?? newestFirst.LastOrDefault())?.KeyId;
 
     /// <summary>
-    /// The two newest versions that can sign now (enabled, within their validity), newest first. A version keeps the key
-    /// already opened for it; a new one is opened once.
+    /// A signer whose activation time hasn't passed signs only because no other version can (the others were disabled, or
+    /// this is the first): products that fetched the key set before it was published refuse its tokens until they fetch again.
+    /// </summary>
+    private void WarnIfEarly(IReadOnlyList<SigningKey> keys, string? signer)
+    {
+        if (keys.FirstOrDefault(key => key.KeyId == signer) is { } signing && signing.ActivatesAt > time.GetUtcNow())
+        {
+            LogEarlySigner(logger, signing.KeyId, signing.ActivatesAt);
+        }
+    }
+
+    /// <summary>
+    /// The versions that can sign now (enabled, within their validity), newest first: those not active yet, the one that signs,
+    /// and older ones whose successor started signing less than <see cref="KeyVaultSigningOptions.Overlap"/> ago, so every
+    /// token they signed still validates however quickly the key was rotated. A version keeps the key already opened for it;
+    /// a new one is opened once.
     /// </summary>
     private List<SigningKey> Load(IReadOnlyList<SigningKey> previous)
     {
         var settings = options.Value;
         _versions ??= services.GetService<IKeyVersions>() ?? new KeyVaultVersions(settings, Credential(services, settings));
         var now = time.GetUtcNow();
+        DateTimeOffset ActivatesAt(KeyVersion version) => version.CreatedOn is { } created ? created + settings.ActivationDelay : DateTimeOffset.MinValue;
         var usable = _versions.List()
             .Where(version => version.Enabled && (version.NotBefore is not { } from || from <= now) && (version.ExpiresOn is not { } until || until > now))
             .OrderByDescending(version => version.CreatedOn ?? DateTimeOffset.MinValue)
-            .Take(2)
             .ToList();
         if (usable.Count == 0)
         {
             throw new InvalidOperationException($"Key Vault key '{settings.KeyName}' has no enabled version that can sign now.");
         }
 
-        return [.. usable.Select(version => previous.FirstOrDefault(key => key.KeyId == version.Version)
-            ?? _versions.Open(version.Version, version.CreatedOn is { } created ? created + settings.ActivationDelay : DateTimeOffset.MinValue))];
+        var signer = usable.FindIndex(version => ActivatesAt(version) <= now) is >= 0 and var index ? index : usable.Count - 1;
+        var published = usable.Take(signer + 1).ToList();
+        for (var older = signer + 1; older < usable.Count && now - ActivatesAt(usable[older - 1]) < settings.Overlap; older++)
+        {
+            published.Add(usable[older]);
+        }
+
+        return [.. published.Select(version => previous.FirstOrDefault(key => key.KeyId == version.Version)
+            ?? _versions.Open(version.Version, ActivatesAt(version)))];
     }
 
     /// <summary>The registered credential; else a managed identity, or the developer credential chain in Development only.</summary>
@@ -216,6 +248,9 @@ internal sealed partial class KeyVaultKeyProvider(
 
     [LoggerMessage(EventId = 8402, Level = LogLevel.Warning, Message = "Checking Key Vault for a new signing key version failed; the current version keeps signing.")]
     private static partial void LogRefreshFailed(ILogger logger, Exception exception);
+
+    [LoggerMessage(EventId = 8404, Level = LogLevel.Warning, Message = "Key Vault key version {KeyId} signs before its activation time {ActivatesAt:o}: no other enabled version can. Products that fetched the key set before it was published refuse its tokens until they fetch again.")]
+    private static partial void LogEarlySigner(ILogger logger, string keyId, DateTimeOffset activatesAt);
 
     [LoggerMessage(EventId = 8403, Level = LogLevel.Information, Message = "Published Key Vault key version {KeyId}; it signs from {ActivatesAt:o}.")]
     private static partial void LogPublished(ILogger logger, string keyId, DateTimeOffset activatesAt);
