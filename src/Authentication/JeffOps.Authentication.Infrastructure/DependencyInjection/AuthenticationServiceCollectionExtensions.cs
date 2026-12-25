@@ -237,6 +237,8 @@ public static class AuthenticationServiceCollectionExtensions
                     }));
 
                 BoundAccessTokens.Register(server);
+                ServerTokenSigning.Register(server);
+                server.AddEventHandler(RefreshIdentityTokens.Descriptor);
                 PushedAuthorizationDpop.Register(server);
                 PushedAuthorizationLimits.Register(server);
                 ProtocolRateLimits.Register(server);

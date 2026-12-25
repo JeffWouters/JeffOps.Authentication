@@ -236,7 +236,8 @@ internal sealed partial class BackchannelLogoutSender(
         try
         {
             // The timeout is for the client's answer: signing the token (the first one loads the keys) doesn't count.
-            using var content = new FormUrlEncodedContent(new Dictionary<string, string> { ["logout_token"] = CreateLogoutToken(client.ClientId, subject, sessionId) });
+            var logoutToken = await CreateLogoutTokenAsync(client.ClientId, subject, sessionId, cancellationToken).ConfigureAwait(false);
+            using var content = new FormUrlEncodedContent(new Dictionary<string, string> { ["logout_token"] = logoutToken });
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopping.Token);
             timeout.CancelAfter(options.Value.BackchannelLogoutTimeout);
             using var response = await httpClientFactory.CreateClient(HttpClientName)
@@ -266,13 +267,21 @@ internal sealed partial class BackchannelLogoutSender(
         }
     }
 
-    internal string CreateLogoutToken(string audience, string subject, string? sessionId = null)
+    /// <summary>A signed logout token; a key that signs remotely (Key Vault) is awaited, not waited on.</summary>
+    internal async Task<string> CreateLogoutTokenAsync(string audience, string subject, string? sessionId, CancellationToken cancellationToken)
+    {
+        var handler = new JsonWebTokenHandler();
+        var descriptor = LogoutTokenDescriptor(audience, subject, sessionId);
+        return await RemoteTokenSigning.CreateTokenAsync(handler, descriptor, cancellationToken).ConfigureAwait(false) ?? handler.CreateToken(descriptor);
+    }
+
+    private SecurityTokenDescriptor LogoutTokenDescriptor(string audience, string subject, string? sessionId)
     {
         var now = time.GetUtcNow();
         var signingKeys = keys.GetSigningKeys();
         var signer = signingKeys.FirstOrDefault(key => key.ActivatesAt <= now) ?? signingKeys[^1];
 
-        return new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
+        return new SecurityTokenDescriptor
         {
             Issuer = options.Value.Issuer?.AbsoluteUri,
             Audience = audience,
@@ -286,7 +295,7 @@ internal sealed partial class BackchannelLogoutSender(
             Claims = new Dictionary<string, object> { ["events"] = new Dictionary<string, object> { [BackchannelLogoutEvent] = new Dictionary<string, object>() } },
             TokenType = "logout+jwt",
             SigningCredentials = new SigningCredentials(new RsaSecurityKey(signer.Key) { KeyId = signer.KeyId }, SecurityAlgorithms.RsaSha256),
-        });
+        };
     }
 
     [LoggerMessage(EventId = 8821, Level = LogLevel.Warning, Message = "Client {ClientId} refused a back-channel logout ({Status}).")]

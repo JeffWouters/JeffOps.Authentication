@@ -91,26 +91,42 @@ internal sealed partial class KeyVaultKeyProvider(
     TimeProvider time,
     ILogger<KeyVaultKeyProvider> logger) : BackgroundService, ITokenKeyProvider
 {
-    private readonly Lock _gate = new();
+    private readonly SemaphoreSlim _gate = new(1, 1);
     private IReadOnlyList<SigningKey>? _keys;
     private string? _signer;
     private IKeyVersions? _versions;
 
     public event EventHandler? KeysChanged;
 
-    public IReadOnlyList<SigningKey> GetSigningKeys()
+    /// <summary>
+    /// The published versions. Loaded at start (<see cref="LoadAsync"/>, before the server reads them), so no request waits on
+    /// Key Vault here; only a read before the start (a test, a tool) loads them now.
+    /// </summary>
+    public IReadOnlyList<SigningKey> GetSigningKeys() =>
+        Volatile.Read(ref _keys) ?? LoadAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
+
+    /// <summary>Reads the versions from Key Vault once, without blocking a thread; later calls return what was loaded.</summary>
+    async ValueTask ITokenKeyProvider.LoadAsync(CancellationToken cancellationToken) => await LoadAsync(cancellationToken).ConfigureAwait(false);
+
+    internal async ValueTask<IReadOnlyList<SigningKey>> LoadAsync(CancellationToken cancellationToken)
     {
-        lock (_gate)
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
             if (_keys is null)
             {
-                _keys = Load(previous: []);
-                _signer = Signer(_keys, time.GetUtcNow());
+                var keys = await ReadVersionsAsync(previous: [], cancellationToken).ConfigureAwait(false);
+                _signer = Signer(keys, time.GetUtcNow());
                 LogNewVersion(logger, _signer ?? string.Empty);
-                WarnIfEarly(_keys, _signer);
+                WarnIfEarly(keys, _signer);
+                Volatile.Write(ref _keys, keys);
             }
 
             return _keys;
+        }
+        finally
+        {
+            _gate.Release();
         }
     }
 
@@ -121,7 +137,11 @@ internal sealed partial class KeyVaultKeyProvider(
         {
             try
             {
-                Refresh();
+                await RefreshAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                return;
             }
 #pragma warning disable CA1031 // A failed check is logged and retried; the current key keeps signing.
             catch (Exception exception)
@@ -136,13 +156,14 @@ internal sealed partial class KeyVaultKeyProvider(
     /// Reads the versions again; notifies listeners when the published set changed or a new version's activation time has
     /// passed (nothing in the vault changes then, only the clock tells).
     /// </summary>
-    internal void Refresh()
+    internal async Task RefreshAsync(CancellationToken cancellationToken)
     {
         bool changed;
-        lock (_gate)
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
             var current = _keys ?? [];
-            var latest = Load(previous: current);
+            var latest = await ReadVersionsAsync(previous: current, cancellationToken).ConfigureAwait(false);
             var signer = Signer(latest, time.GetUtcNow());
             changed = _keys is null
                 || !latest.Select(key => key.KeyId).SequenceEqual(current.Select(key => key.KeyId), StringComparer.Ordinal)
@@ -160,9 +181,13 @@ internal sealed partial class KeyVaultKeyProvider(
                     WarnIfEarly(latest, signer);
                 }
 
-                _keys = latest;
+                Volatile.Write(ref _keys, latest);
                 _signer = signer;
             }
+        }
+        finally
+        {
+            _gate.Release();
         }
 
         if (changed)
@@ -193,13 +218,13 @@ internal sealed partial class KeyVaultKeyProvider(
     /// token they signed still validates however quickly the key was rotated. A version keeps the key already opened for it;
     /// a new one is opened once.
     /// </summary>
-    private List<SigningKey> Load(IReadOnlyList<SigningKey> previous)
+    private async Task<List<SigningKey>> ReadVersionsAsync(IReadOnlyList<SigningKey> previous, CancellationToken cancellationToken)
     {
         var settings = options.Value;
         _versions ??= services.GetService<IKeyVersions>() ?? new KeyVaultVersions(settings, Credential(services, settings));
         var now = time.GetUtcNow();
         DateTimeOffset ActivatesAt(KeyVersion version) => version.CreatedOn is { } created ? created + settings.ActivationDelay : DateTimeOffset.MinValue;
-        var usable = _versions.List()
+        var usable = (await _versions.ListAsync(cancellationToken).ConfigureAwait(false))
             .Where(version => version.Enabled && (version.NotBefore is not { } from || from <= now) && (version.ExpiresOn is not { } until || until > now))
             .OrderByDescending(version => version.CreatedOn ?? DateTimeOffset.MinValue)
             .ToList();
@@ -215,8 +240,14 @@ internal sealed partial class KeyVaultKeyProvider(
             published.Add(usable[older]);
         }
 
-        return [.. published.Select(version => previous.FirstOrDefault(key => key.KeyId == version.Version)
-            ?? _versions.Open(version.Version, ActivatesAt(version)))];
+        var keys = new List<SigningKey>(published.Count);
+        foreach (var version in published)
+        {
+            keys.Add(previous.FirstOrDefault(key => key.KeyId == version.Version)
+                ?? await _versions.OpenAsync(version.Version, ActivatesAt(version), cancellationToken).ConfigureAwait(false));
+        }
+
+        return keys;
     }
 
     /// <summary>The registered credential; else a managed identity, or the developer credential chain in Development only.</summary>
@@ -263,10 +294,10 @@ internal sealed record KeyVersion(string Version, DateTimeOffset? CreatedOn, boo
 internal interface IKeyVersions
 {
     /// <summary>Every version of the key.</summary>
-    IReadOnlyList<KeyVersion> List();
+    Task<IReadOnlyList<KeyVersion>> ListAsync(CancellationToken cancellationToken);
 
     /// <summary>The version <paramref name="version"/> as a signing key that starts signing at <paramref name="activatesAt"/>.</summary>
-    SigningKey Open(string version, DateTimeOffset activatesAt);
+    Task<SigningKey> OpenAsync(string version, DateTimeOffset activatesAt, CancellationToken cancellationToken);
 }
 
 /// <summary>Lists the key's versions and opens one with its public key local and signing in the vault.</summary>
@@ -274,13 +305,20 @@ internal sealed class KeyVaultVersions(KeyVaultSigningOptions settings, TokenCre
 {
     private readonly KeyClient _client = new(settings.VaultUri, credential);
 
-    public IReadOnlyList<KeyVersion> List() =>
-        [.. _client.GetPropertiesOfKeyVersions(settings.KeyName).Select(properties => new KeyVersion(
-            properties.Version, properties.CreatedOn, properties.Enabled == true, properties.NotBefore, properties.ExpiresOn))];
-
-    public SigningKey Open(string version, DateTimeOffset activatesAt)
+    public async Task<IReadOnlyList<KeyVersion>> ListAsync(CancellationToken cancellationToken)
     {
-        KeyVaultKey key = _client.GetKey(settings.KeyName, version);
+        var versions = new List<KeyVersion>();
+        await foreach (var properties in _client.GetPropertiesOfKeyVersionsAsync(settings.KeyName, cancellationToken).ConfigureAwait(false))
+        {
+            versions.Add(new KeyVersion(properties.Version, properties.CreatedOn, properties.Enabled == true, properties.NotBefore, properties.ExpiresOn));
+        }
+
+        return versions;
+    }
+
+    public async Task<SigningKey> OpenAsync(string version, DateTimeOffset activatesAt, CancellationToken cancellationToken)
+    {
+        KeyVaultKey key = await _client.GetKeyAsync(settings.KeyName, version, cancellationToken).ConfigureAwait(false);
         var publicKey = key.Key.ToRSA(includePrivateParameters: false);
         return new SigningKey(version, new RemoteRsa(publicKey, new CryptographyClient(key.Id, credential)), activatesAt);
     }
@@ -290,7 +328,7 @@ internal sealed class KeyVaultVersions(KeyVaultSigningOptions settings, TokenCre
 /// An RSA key whose public half is local and whose signing happens in Key Vault. Token signing needs nothing else; every
 /// operation that would need the private key locally refuses.
 /// </summary>
-internal sealed class RemoteRsa : RSA
+internal sealed class RemoteRsa : RSA, IRemoteSigner
 {
     private readonly RSA _publicKey;
     private readonly CryptographyClient _client;
@@ -311,12 +349,28 @@ internal sealed class RemoteRsa : RSA
     public override void ImportParameters(RSAParameters parameters) =>
         throw new NotSupportedException("A Key Vault key can't be replaced locally.");
 
+    /// <summary>
+    /// Signs in Key Vault and blocks the calling thread until it answers. The token server signs through
+    /// <see cref="SignHashAsync"/> instead; this stays for callers that can only sign synchronously.
+    /// </summary>
     public override byte[] SignHash(byte[] hash, HashAlgorithmName hashAlgorithm, RSASignaturePadding padding)
     {
         ArgumentNullException.ThrowIfNull(hash);
+        return _client.Sign(Algorithm(hashAlgorithm, padding), hash).Signature;
+    }
+
+    /// <summary>Signs in Key Vault without blocking a thread.</summary>
+    public async Task<byte[]> SignHashAsync(byte[] hash, HashAlgorithmName hashAlgorithm, RSASignaturePadding padding, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(hash);
+        return (await _client.SignAsync(Algorithm(hashAlgorithm, padding), hash, cancellationToken).ConfigureAwait(false)).Signature;
+    }
+
+    private static Azure.Security.KeyVault.Keys.Cryptography.SignatureAlgorithm Algorithm(HashAlgorithmName hashAlgorithm, RSASignaturePadding padding)
+    {
         ArgumentNullException.ThrowIfNull(padding);
 
-        var algorithm = (hashAlgorithm.Name, padding.Mode) switch
+        return (hashAlgorithm.Name, padding.Mode) switch
         {
             ("SHA256", RSASignaturePaddingMode.Pkcs1) => Azure.Security.KeyVault.Keys.Cryptography.SignatureAlgorithm.RS256,
             ("SHA384", RSASignaturePaddingMode.Pkcs1) => Azure.Security.KeyVault.Keys.Cryptography.SignatureAlgorithm.RS384,
@@ -326,8 +380,6 @@ internal sealed class RemoteRsa : RSA
             ("SHA512", RSASignaturePaddingMode.Pss) => Azure.Security.KeyVault.Keys.Cryptography.SignatureAlgorithm.PS512,
             _ => throw new CryptographicException($"Unsupported signature algorithm {hashAlgorithm.Name}/{padding.Mode}."),
         };
-
-        return _client.Sign(algorithm, hash).Signature;
     }
 
     public override bool VerifyHash(byte[] hash, byte[] signature, HashAlgorithmName hashAlgorithm, RSASignaturePadding padding) =>

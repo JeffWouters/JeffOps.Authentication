@@ -289,6 +289,14 @@ public sealed class ClientDefinition
     public bool RequireDpop { get; set; }
 
     /// <summary>
+    /// Whether a refresh gives this client a new ID token (OpenID Connect makes it optional). Off for a client that reads only
+    /// the access and refresh tokens of a refresh answer: one token less to sign and store per refresh. The authorization code
+    /// exchange always gives one (with <c>openid</c>), and a refresh that narrows the scope without <c>openid</c> never does.
+    /// Default: true.
+    /// </summary>
+    public bool IdentityTokenOnRefresh { get; set; } = true;
+
+    /// <summary>
     /// External identities that may act as this client (workload identity federation): a token from a trusted issuer (a CI
     /// system, Kubernetes, a cloud) with this subject and audience is exchanged for this client's token, with no secret.
     /// </summary>

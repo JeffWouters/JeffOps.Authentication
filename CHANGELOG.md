@@ -5,6 +5,18 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 
 ## [Unreleased]
 
+### Performance
+
+- **One Key Vault call per refresh, none per authorize** (PERF-AUTHN-2). While another provider (Key Vault) signs, refresh
+  tokens, authorization codes, device and user codes are signed with HMAC-SHA512 under a key derived from the database
+  store's encryption key (`DatabaseKeyStore.GetServerTokenSigningKeys`), never published and accepted only for those token
+  types; access and ID tokens are pinned to the provider's key. Refresh tokens signed by the provider before the change
+  still redeem. A remote signer (`IRemoteSigner`, implemented by the Key Vault key) is awaited instead of blocking a
+  thread, for tokens and logout tokens; the Key Vault key versions are read and refreshed asynchronously, at start
+  (`ITokenKeyProvider.LoadAsync`, default no-op). No ID token on a refresh that narrows the scope without `openid`, nor for
+  a client with `ClientDefinition.IdentityTokenOnRefresh` off (default on). A rollback to a version before this change
+  can't read the locally signed refresh tokens: their users sign in again.
+
 ### Security
 
 - **Security events** (AZ-3). `SecurityEvents` (category `JeffOps.Authentication.SecurityEvents`, event ids 8861–8865)

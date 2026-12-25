@@ -76,13 +76,16 @@ internal sealed partial class ServerCredentialsSetup(
     private static partial void LogTooManyKeys(Microsoft.Extensions.Logging.ILogger logger, int count, int max);
 }
 
-/// <summary>Builds the server's credentials at start, so a key set <see cref="ServerCredentialsSetup"/> refuses fails the start.</summary>
-internal sealed class ServerCredentialsCheck(IOptionsMonitor<OpenIddictServerOptions> server) : Microsoft.Extensions.Hosting.IHostedService
+/// <summary>
+/// Builds the server's credentials at start, so a key set <see cref="ServerCredentialsSetup"/> refuses fails the start. The
+/// signing keys are loaded first without blocking a thread (Key Vault is read here, not on the first request).
+/// </summary>
+internal sealed class ServerCredentialsCheck(ITokenKeyProvider signing, IOptionsMonitor<OpenIddictServerOptions> server) : Microsoft.Extensions.Hosting.IHostedService
 {
-    public Task StartAsync(CancellationToken cancellationToken)
+    public async Task StartAsync(CancellationToken cancellationToken)
     {
+        await signing.LoadAsync(cancellationToken).ConfigureAwait(false);
         _ = server.CurrentValue;
-        return Task.CompletedTask;
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;

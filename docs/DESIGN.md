@@ -569,6 +569,18 @@ authorization management API never treats a PAT-derived caller as Root.
   active keys than the ones loaded (another instance rotated). A key this instance can't decrypt is skipped and logged,
   never retired; when none of a kind can be decrypted, loading fails. Outside Development the Data Protection key ring
   must be persisted and encrypted at rest (`KeyManagementOptions.XmlRepository` and `XmlEncryptor`), or startup fails.
+- **Which key signs which token (PERF-AUTHN-2, 2026-12):** while another provider signs (Key Vault), only the tokens others
+  validate reach it: access tokens and ID tokens are pinned to its published key. The tokens only this server reads back
+  (refresh tokens, authorization codes, device and user codes) are signed with HMAC-SHA512 under a key derived (HKDF-SHA512,
+  own label) from the database store's active encryption key, so it rotates, activates and retires with that key and every
+  instance that can decrypt a refresh token can check its signature. Those tokens are encrypted as before and bound to
+  their token-table row. The derived key is never a signing credential, never published, and accepted only for a token whose
+  signed `typ` header names one of those four types; for those, the provider's keys stay accepted too, so tokens signed
+  before the change keep working. While the database signs everything, nothing changes. A key that signs remotely
+  (`IRemoteSigner`) is awaited, never waited on: the token handler builds the token twice, the first time to learn the
+  bytes to sign; the Key Vault key versions are read at start (`ITokenKeyProvider.LoadAsync`) and refreshed in the
+  background, both awaited. No ID token on a refresh that narrows the scope without `openid`, or for a client with
+  `IdentityTokenOnRefresh` off.
 
 ### 7.6 Session revalidation (kept as-is, generalised)
 

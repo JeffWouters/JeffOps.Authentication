@@ -37,6 +37,24 @@ public sealed class RemoteRsaTests
     }
 
     [Fact]
+    public async Task Signing_can_be_awaited_and_gives_the_same_signature_as_the_vault()
+    {
+        using var vaultKey = RSA.Create(2048);
+        using var publicKey = RSA.Create();
+        publicKey.ImportParameters(vaultKey.ExportParameters(false));
+        var client = new FakeCryptographyClient(vaultKey);
+        using var remote = new RemoteRsa(publicKey, client);
+        var hash = SHA256.HashData("header.payload"u8);
+
+        var signature = await ((JeffOps.Authentication.Application.Abstractions.IRemoteSigner)remote)
+            .SignHashAsync(hash, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1, TestContext.Current.CancellationToken);
+
+        vaultKey.VerifyHash(hash, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1).ShouldBeTrue();
+        client.AsyncSigns.ShouldBe(1);
+        client.SyncSigns.ShouldBe(0, "no thread waited on the vault");
+    }
+
+    [Fact]
     public void The_private_key_never_leaves_the_vault()
     {
         using var vaultKey = RSA.Create(2048);
@@ -58,7 +76,23 @@ public sealed class RemoteRsaTests
     /// <summary>Signs locally where Key Vault would sign remotely.</summary>
     private sealed class FakeCryptographyClient(RSA key) : CryptographyClient
     {
+        public int SyncSigns { get; private set; }
+
+        public int AsyncSigns { get; private set; }
+
         public override SignResult Sign(SignatureAlgorithm algorithm, byte[] digest, CancellationToken cancellationToken = default)
+        {
+            SyncSigns++;
+            return Result(algorithm, digest);
+        }
+
+        public override Task<SignResult> SignAsync(SignatureAlgorithm algorithm, byte[] digest, CancellationToken cancellationToken = default)
+        {
+            AsyncSigns++;
+            return Task.FromResult(Result(algorithm, digest));
+        }
+
+        private SignResult Result(SignatureAlgorithm algorithm, byte[] digest)
         {
             algorithm.ShouldBe(SignatureAlgorithm.RS256);
             return Azure.Security.KeyVault.Keys.CryptographyModelFactory.SignResult("https://vault.test/keys/k/v1", key.SignHash(digest, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1), algorithm);
