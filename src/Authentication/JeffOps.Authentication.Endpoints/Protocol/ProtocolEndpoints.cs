@@ -465,13 +465,25 @@ internal static class ProtocolEndpoints
     private const string ClientProvidersError = "provider_not_allowed";
 
     /// <summary>
-    /// Whether the end-session request is the user's own: an <c>id_token_hint</c> for this very session, a navigation from this site
+    /// Whether the end-session request is the user's own: an <c>id_token_hint</c> for this very session, or a
+    /// <c>logout_hint</c> naming it (its <c>sid</c>, which only the session's clients hold), a navigation from this site
     /// itself (<c>Sec-Fetch-Site: same-origin</c>), or the confirmation form posted back. <c>Sec-Fetch-Site: none</c> (the
     /// address bar, a bookmark, a link opened from a mail program) is not enough: the user confirms (review AUTHN-R5).
     /// </summary>
     private static async Task<bool> SignOutIntendedAsync(HttpContext context, System.Security.Claims.ClaimsPrincipal signedIn, Microsoft.AspNetCore.Antiforgery.IAntiforgery antiforgery, ClaimNames names)
     {
         if (string.Equals(context.Request.Headers["Sec-Fetch-Site"].ToString(), "same-origin", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        // A client signing out without putting the ID token in a URL (RP-Initiated Logout 1.0 §2: logout_hint, with
+        // client_id): the hint must be this very session's id, compared in constant time.
+        if (Single(context, "logout_hint") is { Length: > 0 } logoutHint
+            && !string.IsNullOrEmpty(Single(context, Parameters.ClientId))
+            && SignInPrincipal.SessionId(signedIn, names) is { } current
+            && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+                System.Text.Encoding.UTF8.GetBytes(logoutHint), System.Text.Encoding.UTF8.GetBytes(current)))
         {
             return true;
         }

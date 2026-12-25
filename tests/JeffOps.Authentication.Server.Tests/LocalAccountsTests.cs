@@ -448,6 +448,30 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_client_signs_out_with_the_session_s_id_as_logout_hint_without_the_id_token_in_a_url()
+    {
+        // SHELL-8: a form POST with client_id and logout_hint = the session's sid, no id_token_hint anywhere.
+        var host = await StartAsync();
+        await RegisterVerifiedAsync(host, "ada@example.com");
+        using var browser = new Browser(host);
+        await LoginAsync(browser, "ada@example.com", Password);
+        var tokens = await AuthorizeAsync(host, browser, "openid offline_access");
+        var sid = new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(tokens.IdToken!).GetClaim("sid").Value;
+
+        HttpRequestMessage SignOut(string hint) => new(HttpMethod.Post, "connect/endsession")
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["client_id"] = TokenServerHost.BffClient, ["logout_hint"] = hint }),
+        };
+
+        (await browser.SendAsync(SignOut("not-this-session"))).Headers.Location!.OriginalString.ShouldStartWith("/account/logout", customMessage: "another session's id proves nothing");
+        (await host.RefreshAsync(tokens.RefreshToken!)).Status.ShouldBe(HttpStatusCode.OK);
+
+        var signedOut = await browser.SendAsync(SignOut(sid));
+        signedOut.Headers.Location!.OriginalString.ShouldNotStartWith("/account/logout");
+        (await host.RefreshAsync(tokens.RefreshToken!)).Error.ShouldBe("invalid_grant");
+    }
+
+    [Fact]
     public async Task Sign_in_attempts_for_one_account_are_rate_limited()
     {
         var host = await StartAsync(new() { ["JeffOps:RateLimiting:SignInPerAccount:PermitLimit"] = "3" });
