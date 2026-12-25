@@ -15,7 +15,8 @@ namespace JeffOps.Authentication.Infrastructure.Server;
 /// (<see cref="DatabaseKeyStore.GetServerTokenSigningKeys"/>) instead of one Key Vault call each; they are encrypted too, and
 /// each is bound to its row in the token table. Access tokens and ID tokens, which others validate, are pinned to the
 /// provider's published key. The local key is never published, never added to the server's signing credentials (so nothing
-/// else can pick it), and is accepted only for a token whose signed header names one of those four types. Tokens of those
+/// else can pick it), and is accepted only for a token whose signed header names one of those four types and whose payload
+/// names no other (<c>token_usage</c>). Tokens of those
 /// types signed with the provider's key before the change keep validating: both keys are accepted for them, also while the
 /// option is off (so switching it off never refuses a token already issued).
 /// </summary>
@@ -112,7 +113,7 @@ internal static class ServerTokenSigning
             parameters.IssuerSigningKeyResolver = (token, securityToken, kid, validationParameters) =>
             {
                 var keys = resolve?.Invoke(token, securityToken, kid, validationParameters)?.ToList() ?? Matching(published, kid);
-                if (securityToken is JsonWebToken { Typ: { } type } && ServerOnlyHeaderTypes.Contains(type))
+                if (MayCarryLocalSignature(securityToken))
                 {
                     var local = store.GetServerTokenSigningKeys();
                     return [.. Matching(local, kid), .. keys.Count > 0 ? keys : published];
@@ -123,6 +124,15 @@ internal static class ServerTokenSigning
 
             return default;
         }
+
+        /// <summary>
+        /// A token the local key may have signed: its signed header names a server-only type, and its payload carries no
+        /// <c>token_usage</c>, which OpenIddict reads as the type (access or ID token) in place of the header (review L1).
+        /// </summary>
+        internal static bool MayCarryLocalSignature(SecurityToken securityToken) =>
+            securityToken is JsonWebToken { Typ: { } type } token
+            && ServerOnlyHeaderTypes.Contains(type)
+            && !token.TryGetPayloadValue<object>("token_usage", out _);
 
         private static List<SecurityKey> Matching(IEnumerable<SecurityKey> keys, string? kid) =>
             kid is null ? [.. keys] : [.. keys.Where(key => string.Equals(key.KeyId, kid, StringComparison.Ordinal))];

@@ -222,6 +222,28 @@ public sealed class TokenSigningTests
     }
 
     [Fact]
+    public async Task A_local_signature_on_a_token_that_claims_to_be_an_access_token_in_its_payload_is_refused()
+    {
+        await using var server = await StartAsync(new RemoteKey());
+        var account = await server.CreateAccountAsync();
+        var tokens = await server.SignInAsync(account.Id, scope: Scope);
+        await AllowIntrospectionAsync(server);
+
+        // The genuine access token's payload with token_usage=access_token (which OpenIddict reads as the type), a refresh
+        // token's header type (so the local key would be offered), signed with the local key.
+        var genuine = new JsonWebToken(tokens.AccessToken!);
+        var payload = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(Base64UrlEncoder.DecodeBytes(genuine.EncodedPayload))!;
+        payload["token_usage"] = JsonSerializer.SerializeToElement("access_token");
+        var forged = new JsonWebTokenHandler().CreateToken(JsonSerializer.Serialize(payload),
+            new SigningCredentials(LocalKey(server), ServerTokenSigning.LocalAlgorithm), new Dictionary<string, object> { ["typ"] = "oi_reft+jwt" });
+
+        (await IntrospectAsync(server, forged)).GetProperty("active").GetBoolean().ShouldBeFalse();
+        (await server.SendAsync(HttpMethod.Get, "account/pats", forged)).StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+        (await server.SendAsync(HttpMethod.Get, "connect/userinfo", forged)).StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+        (await IntrospectAsync(server, tokens.AccessToken!)).GetProperty("active").GetBoolean().ShouldBeTrue("the genuine one still is");
+    }
+
+    [Fact]
     public async Task A_locally_signed_refresh_token_is_introspected_as_active_and_once_revoked_is_inactive_and_refused()
     {
         await using var server = await StartAsync(new RemoteKey());

@@ -575,7 +575,8 @@ authorization management API never treats a PAT-derived caller as Root.
   own label) from the database store's active encryption key, so it rotates, activates and retires with that key and every
   instance that can decrypt a refresh token can check its signature. Those tokens are encrypted as before and bound to
   their token-table row. The derived key is never a signing credential, never published, and accepted only for a token whose
-  signed `typ` header names one of those four types; for those, the provider's keys stay accepted too, so tokens signed
+  signed `typ` header names one of those four types and whose payload has no `token_usage` (which OpenIddict reads as
+  the type in place of the header); for those, the provider's keys stay accepted too, so tokens signed
   before the change keep working. Acceptance doesn't depend on the option: a deployment first ships with it off (the
   build that accepts both kinds is then the rollback target), switches it on by configuration, and switching it off again
   is the kill switch that refuses nothing issued. A rollback to a build without acceptance, once it is on, signs everyone
