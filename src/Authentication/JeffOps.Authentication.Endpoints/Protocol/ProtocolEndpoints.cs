@@ -485,7 +485,7 @@ internal static class ProtocolEndpoints
 
     /// <summary>
     /// Whether the end-session request is the user's own: an <c>id_token_hint</c> for this very session, or a
-    /// <c>logout_hint</c> naming it (its <c>sid</c>, which only the session's clients hold), a navigation from this site
+    /// <c>logout_hint</c> naming it (its <c>sid</c>) from a <c>client_id</c> that holds a grant of this session, a navigation from this site
     /// itself (<c>Sec-Fetch-Site: same-origin</c>), or the confirmation form posted back. <c>Sec-Fetch-Site: none</c> (the
     /// address bar, a bookmark, a link opened from a mail program) is not enough: the user confirms (review AUTHN-R5).
     /// </summary>
@@ -497,12 +497,14 @@ internal static class ProtocolEndpoints
         }
 
         // A client signing out without putting the ID token in a URL (RP-Initiated Logout 1.0 §2: logout_hint, with
-        // client_id): the hint must be this very session's id, compared in constant time.
+        // client_id): the hint must be this very session's id, compared in constant time, and the client must hold a grant
+        // of this session. The sid also reaches APIs in access tokens, so knowing it alone proves nothing.
         if (Single(context, "logout_hint") is { Length: > 0 } logoutHint
-            && !string.IsNullOrEmpty(Single(context, Parameters.ClientId))
+            && Single(context, Parameters.ClientId) is { Length: > 0 } hintClient
             && SignInPrincipal.SessionId(signedIn, names) is { } current
             && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
-                System.Text.Encoding.UTF8.GetBytes(logoutHint), System.Text.Encoding.UTF8.GetBytes(current)))
+                System.Text.Encoding.UTF8.GetBytes(logoutHint), System.Text.Encoding.UTF8.GetBytes(current))
+            && await HoldsGrantOfSessionAsync(context, hintClient, signedIn, names).ConfigureAwait(false))
         {
             return true;
         }
@@ -520,6 +522,47 @@ internal static class ProtocolEndpoints
             && string.Equals(hint.FindFirst(names.Subject)?.Value, signedIn.FindFirst(names.Subject)?.Value, StringComparison.Ordinal)
             && SignInPrincipal.SessionId(signedIn, names) is { } session
             && string.Equals(hint.FindFirst(names.SessionId)?.Value, session, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="clientId"/> got a grant of the signed-in user since this session's sign-in: an authorization
+    /// or a token created since then. Grants don't record the session, so its start stands in for it.
+    /// </summary>
+    private static async Task<bool> HoldsGrantOfSessionAsync(HttpContext context, string clientId, System.Security.Claims.ClaimsPrincipal signedIn, ClaimNames names)
+    {
+        var services = context.RequestServices;
+        var cancellationToken = context.RequestAborted;
+        if (signedIn.FindFirst(names.Subject)?.Value is not { Length: > 0 } subject
+            || SignInPrincipal.SignedInAt(signedIn, names) is not { } signedInAt
+            || await services.GetRequiredService<IOpenIddictApplicationManager>().FindByClientIdAsync(clientId, cancellationToken).ConfigureAwait(false) is not { } application
+            || await services.GetRequiredService<IOpenIddictApplicationManager>().GetIdAsync(application, cancellationToken).ConfigureAwait(false) is not { Length: > 0 } applicationId)
+        {
+            return false;
+        }
+
+        // The sign-in time is kept to the second; a grant is never older than its session.
+        var since = signedInAt.AddSeconds(-1);
+        var authorizations = services.GetRequiredService<IOpenIddictAuthorizationManager>();
+        await foreach (var authorization in authorizations.FindBySubjectAsync(subject, cancellationToken).ConfigureAwait(false))
+        {
+            if (string.Equals(await authorizations.GetApplicationIdAsync(authorization, cancellationToken).ConfigureAwait(false), applicationId, StringComparison.Ordinal)
+                && await authorizations.GetCreationDateAsync(authorization, cancellationToken).ConfigureAwait(false) is { } created && created >= since)
+            {
+                return true;
+            }
+        }
+
+        var tokens = services.GetRequiredService<IOpenIddictTokenManager>();
+        await foreach (var token in tokens.FindBySubjectAsync(subject, cancellationToken).ConfigureAwait(false))
+        {
+            if (string.Equals(await tokens.GetApplicationIdAsync(token, cancellationToken).ConfigureAwait(false), applicationId, StringComparison.Ordinal)
+                && await tokens.GetCreationDateAsync(token, cancellationToken).ConfigureAwait(false) is { } created && created >= since)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>A parameter of the authorize request as the browser sent it (query or form), when given once.</summary>

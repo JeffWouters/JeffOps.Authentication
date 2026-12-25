@@ -458,17 +458,29 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
         var tokens = await AuthorizeAsync(host, browser, "openid offline_access");
         var sid = new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(tokens.IdToken!).GetClaim("sid").Value;
 
-        HttpRequestMessage SignOut(string hint) => new(HttpMethod.Post, "connect/endsession")
+        HttpRequestMessage SignOut(string hint, string client = TokenServerHost.BffClient) => new(HttpMethod.Post, "connect/endsession")
         {
-            Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["client_id"] = TokenServerHost.BffClient, ["logout_hint"] = hint }),
+            Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["client_id"] = client, ["logout_hint"] = hint }),
         };
 
+        async Task<string> RefreshedAsync(string refreshToken, string because)
+        {
+            var refreshed = await host.RefreshAsync(refreshToken);
+            refreshed.Status.ShouldBe(HttpStatusCode.OK, because);
+            return refreshed.Body.GetProperty("refresh_token").GetString()!;
+        }
+
         (await browser.SendAsync(SignOut("not-this-session"))).Headers.Location!.OriginalString.ShouldStartWith("/account/logout", customMessage: "another session's id proves nothing");
-        (await host.RefreshAsync(tokens.RefreshToken!)).Status.ShouldBe(HttpStatusCode.OK);
+        var refreshToken = await RefreshedAsync(tokens.RefreshToken!, "another session's id signed nobody out");
+
+        // The sid reaches APIs too: from a client without a grant of this session it proves nothing either.
+        var otherClient = await browser.SendAsync(SignOut(sid, TokenServerHost.ServiceClient));
+        otherClient.Headers.Location?.OriginalString.ShouldStartWith("/account/logout");
+        refreshToken = await RefreshedAsync(refreshToken, "a client without a grant of the session signed nobody out");
 
         var signedOut = await browser.SendAsync(SignOut(sid));
         signedOut.Headers.Location!.OriginalString.ShouldNotStartWith("/account/logout");
-        (await host.RefreshAsync(tokens.RefreshToken!)).Error.ShouldBe("invalid_grant");
+        (await host.RefreshAsync(refreshToken)).Error.ShouldBe("invalid_grant");
     }
 
     [Fact]
