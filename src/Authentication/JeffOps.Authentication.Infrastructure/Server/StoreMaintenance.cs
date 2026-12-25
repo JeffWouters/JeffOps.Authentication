@@ -291,10 +291,10 @@ internal sealed partial class StoreMaintenance(
     [LoggerMessage(EventId = 8804, Level = LogLevel.Error, Message = "Deleting expired replay entries and sessions failed; retrying at the next pass.")]
     private static partial void LogSweepFailed(ILogger logger, Exception exception);
 
-    [LoggerMessage(EventId = 8806, Level = LogLevel.Warning, Message = "Store maintenance pass {Lease} ran out of its {Interval} and was stopped; the next wake-up continues it.")]
+    [LoggerMessage(EventId = 8810, Level = LogLevel.Warning, Message = "Store maintenance pass {Lease} ran out of its {Interval} and was stopped; the next wake-up continues it.")]
     private static partial void LogOutOfTime(ILogger logger, string lease, TimeSpan interval);
 
-    [LoggerMessage(EventId = 8805, Level = LogLevel.Debug, Message = "Claiming the store maintenance lease {Lease} failed; asking again at the next pass.")]
+    [LoggerMessage(EventId = 8809, Level = LogLevel.Debug, Message = "Claiming the store maintenance lease {Lease} failed; asking again at the next pass.")]
     private static partial void LogClaimFailed(ILogger logger, Exception exception, string lease);
 }
 
