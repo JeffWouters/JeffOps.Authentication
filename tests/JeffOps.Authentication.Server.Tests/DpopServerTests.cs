@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace JeffOps.Authentication.Server.Tests;
 
-public sealed class DpopServerTests
+public class DpopServerTests
 {
     private const string TokenUrl = "https://localhost/connect/token";
     private const string DpopClient = "dpop-svc";
@@ -67,7 +67,7 @@ public sealed class DpopServerTests
     [Fact]
     public async Task With_server_nonces_a_proof_must_carry_a_recent_nonce_from_this_server()
     {
-        await using var host = await TokenServerHost.StartAsync(new()
+        await using var host = await TokenServerHost.StartAsync(keys: Keys, overrides: new()
         {
             ["JeffOps:TokenServer:RequireDpopNonce"] = "true",
             ["JeffOps:TokenServer:Clients:3:ClientId"] = DpopClient,
@@ -200,7 +200,10 @@ public sealed class DpopServerTests
         return await host.Client.SendAsync(request, TestContext.Current.CancellationToken);
     }
 
-    private static Task<TokenServerHost> StartAsync() => TokenServerHost.StartAsync(new()
+    /// <summary>Which keys the servers of these tests sign with; the local-signing run overrides it (review M3).</summary>
+    protected virtual ServerKeys Keys => ServerKeys.Database;
+
+    private Task<TokenServerHost> StartAsync() => TokenServerHost.StartAsync(keys: Keys, overrides: new()
     {
         ["JeffOps:TokenServer:Clients:3:ClientId"] = DpopClient,
         ["JeffOps:TokenServer:Clients:3:ClientSecret"] = DpopSecret,

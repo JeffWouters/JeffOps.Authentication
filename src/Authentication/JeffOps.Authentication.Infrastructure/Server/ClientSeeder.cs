@@ -147,7 +147,13 @@ internal sealed partial class AuthenticationStartup(IServiceProvider services, I
 
             if (await scopes.FindByNameAsync(name, cancellationToken).ConfigureAwait(false) is { } existing)
             {
-                await scopes.UpdateAsync(existing, descriptor, cancellationToken).ConfigureAwait(false);
+                // Written only when configuration changed it: every start of every replica used to rewrite each scope (PERF-AUTHN-12).
+                var stored = new OpenIddictScopeDescriptor();
+                await scopes.PopulateAsync(stored, existing, cancellationToken).ConfigureAwait(false);
+                if (!SameScope(stored, descriptor))
+                {
+                    await scopes.UpdateAsync(existing, descriptor, cancellationToken).ConfigureAwait(false);
+                }
             }
             else
             {
@@ -155,6 +161,14 @@ internal sealed partial class AuthenticationStartup(IServiceProvider services, I
             }
         }
     }
+
+    /// <summary>Whether the stored scope already is what the seeder would write: name, display name, resources, nothing else.</summary>
+    internal static bool SameScope(OpenIddictScopeDescriptor stored, OpenIddictScopeDescriptor wanted) =>
+        string.Equals(stored.Name, wanted.Name, StringComparison.Ordinal)
+        && string.Equals(stored.DisplayName, wanted.DisplayName, StringComparison.Ordinal)
+        && string.IsNullOrEmpty(stored.Description)
+        && stored.DisplayNames.Count == 0 && stored.Descriptions.Count == 0 && stored.Properties.Count == 0
+        && stored.Resources.SetEquals(wanted.Resources);
 
     private async Task SeedClientAsync(IOpenIddictApplicationManager applications, ClientDefinition client, CancellationToken cancellationToken)
     {

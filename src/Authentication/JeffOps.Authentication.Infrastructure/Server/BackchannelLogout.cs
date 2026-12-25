@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Security.Claims;
 using JeffOps.Authentication.Application;
@@ -11,7 +12,9 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
+using Microsoft.EntityFrameworkCore;
 using OpenIddict.Abstractions;
+using OpenIddict.EntityFrameworkCore.Models;
 
 namespace JeffOps.Authentication.Infrastructure.Server;
 
@@ -25,8 +28,7 @@ namespace JeffOps.Authentication.Infrastructure.Server;
 /// </summary>
 internal sealed class BackchannelLogoutNotifier(
     IOpenIddictTokenManager tokens,
-    IOpenIddictAuthorizationManager authorizations,
-    IOpenIddictApplicationManager applications,
+    Persistence.AuthenticationDbContext db,
     BackchannelLogoutSender sender,
     IOptions<TokenServerOptions> options,
     TimeProvider time)
@@ -61,13 +63,15 @@ internal sealed class BackchannelLogoutNotifier(
 
     /// <summary>
     /// One session ended (the user signed out here, or a refresh token was used twice and its chain revoked): clients drop
-    /// that session. Its refresh tokens are refused by the refresh grant; the account's other sessions continue.
+    /// that session. Its refresh tokens are refused by the refresh grant; the account's other sessions continue. The clients
+    /// are found here (one query); telling them happens in the background (PERF-AUTHN-V3): back-channel logout is best-effort,
+    /// and a slow client must not hold the sign-out page. Failures are logged and retried as before.
     /// </summary>
     public async Task SessionEndedAsync(Guid accountId, string sessionId, CancellationToken cancellationToken)
     {
         var subject = accountId.ToString();
         var clients = await ClientsHoldingGrantsAsync(subject, cancellationToken).ConfigureAwait(false);
-        await sender.SendAsync(clients, subject, sessionId, cancellationToken).ConfigureAwait(false);
+        sender.Enqueue(clients, subject, sessionId);
     }
 
     private async Task EndSessionsAsync(Guid accountId, CancellationToken cancellationToken)
@@ -95,41 +99,21 @@ internal sealed class BackchannelLogoutNotifier(
             return [];
         }
 
-        var now = time.GetUtcNow();
-        var since = now - options.Value.LongestSessionLifetime;
-        var applicationIds = new HashSet<string>(StringComparer.Ordinal);
-        await foreach (var authorization in authorizations.FindBySubjectAsync(subject, cancellationToken).ConfigureAwait(false))
-        {
-            if (await authorizations.GetCreationDateAsync(authorization, cancellationToken).ConfigureAwait(false) is not { } created || created >= since)
-            {
-                if (await authorizations.GetApplicationIdAsync(authorization, cancellationToken).ConfigureAwait(false) is { Length: > 0 } applicationId)
-                {
-                    applicationIds.Add(applicationId);
-                }
-            }
-        }
+        // One statement, only the distinct client ids, nothing tracked (PERF-AUTHN-V3); the indexes on Subject serve it.
+        var now = time.GetUtcNow().UtcDateTime;
+        var since = (time.GetUtcNow() - options.Value.LongestSessionLifetime).UtcDateTime;
+        var fromAuthorizations = db.Set<OpenIddictEntityFrameworkCoreAuthorization>()
+            .Where(authorization => authorization.Subject == subject && authorization.Application != null
+                && (authorization.CreationDate == null || authorization.CreationDate >= since))
+            .Select(authorization => authorization.Application!.ClientId);
 
         // Tokens without an authorization (a token exchange, for one) count the same way.
-        await foreach (var token in tokens.FindBySubjectAsync(subject, cancellationToken).ConfigureAwait(false))
-        {
-            var created = await tokens.GetCreationDateAsync(token, cancellationToken).ConfigureAwait(false);
-            var expires = await tokens.GetExpirationDateAsync(token, cancellationToken).ConfigureAwait(false);
-            if ((created is null || created >= since || expires is null || expires > now)
-                && await tokens.GetApplicationIdAsync(token, cancellationToken).ConfigureAwait(false) is { Length: > 0 } applicationId)
-            {
-                applicationIds.Add(applicationId);
-            }
-        }
-
-        var clientIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var applicationId in applicationIds)
-        {
-            if (await applications.FindByIdAsync(applicationId, cancellationToken).ConfigureAwait(false) is { } application
-                && await applications.GetClientIdAsync(application, cancellationToken).ConfigureAwait(false) is { } clientId)
-            {
-                clientIds.Add(clientId);
-            }
-        }
+        var fromTokens = db.Set<OpenIddictEntityFrameworkCoreToken>()
+            .Where(token => token.Subject == subject && token.Application != null
+                && (token.CreationDate == null || token.CreationDate >= since || token.ExpirationDate == null || token.ExpirationDate > now))
+            .Select(token => token.Application!.ClientId);
+        var clientIds = (await fromAuthorizations.Union(fromTokens).ToListAsync(cancellationToken).ConfigureAwait(false))
+            .OfType<string>().ToHashSet(StringComparer.Ordinal);
 
         return [.. withHook.Where(client => clientIds.Contains(client.ClientId))];
     }
@@ -160,10 +144,70 @@ internal sealed partial class BackchannelLogoutSender(
     /// <summary>At most this many logouts wait for a retry at once; more are dropped (and logged).</summary>
     internal const int MaxWaiting = 1_000;
 
+    /// <summary>
+    /// At most this many first attempts run at once (review M2); more wait for a free slot (logged once while full), so a
+    /// burst of sign-outs can't open hundreds of connections.
+    /// </summary>
+    internal const int MaxConcurrentFirstAttempts = 32;
+
     private const string BackchannelLogoutEvent = "http://schemas.openid.net/event/backchannel-logout";
 
+    // Cancelled when the host's shutdown time is up (or the host is disposed): whatever still runs then is dropped, and logged.
     private readonly CancellationTokenSource _stopping = new();
+    private readonly SemaphoreSlim _firstAttempts = new(MaxConcurrentFirstAttempts, MaxConcurrentFirstAttempts);
+    private readonly ConcurrentDictionary<long, Task> _inFlight = new();
+    private long _nextSend;
     private int _waiting;
+    private int _full;
+    private volatile bool _stopRequested;
+    private int _disposed;
+
+    /// <summary>
+    /// Tells <paramref name="clients"/> in the background, independent of the caller (its request may end first); those that
+    /// couldn't be reached are tried again later, as with <see cref="SendAsync"/>. Nothing is stored: a logout the process
+    /// can't send before it stops is dropped, and logged with its client id. Stopping waits for the sends in flight.
+    /// </summary>
+    public void Enqueue(IReadOnlyList<ClientDefinition> clients, string subject, string? sessionId)
+    {
+        if (clients.Count == 0)
+        {
+            return;
+        }
+
+        if (_stopRequested)
+        {
+            foreach (var client in clients)
+            {
+                LogDropped(logger, client.ClientId);
+            }
+
+            return;
+        }
+
+        // Registered before it starts, so its removal (when it ends) can't come first.
+        var id = Interlocked.Increment(ref _nextSend);
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var send = Task.Run(async () =>
+        {
+            await start.Task.ConfigureAwait(false);
+            try
+            {
+                await SendAsync(clients, subject, sessionId, _stopping.Token).ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // A background logout that fails is logged; the session has ended regardless.
+            catch (Exception exception)
+#pragma warning restore CA1031
+            {
+                LogFailed(logger, exception, string.Join(",", clients.Select(client => client.ClientId)));
+            }
+            finally
+            {
+                _inFlight.TryRemove(id, out _);
+            }
+        });
+        _inFlight.TryAdd(id, send);
+        start.SetResult();
+    }
 
     /// <summary>Tells <paramref name="clients"/> at once; those that couldn't be reached are tried again later.</summary>
     public Task SendAsync(IReadOnlyList<ClientDefinition> clients, string subject, string? sessionId, CancellationToken cancellationToken) =>
@@ -171,13 +215,85 @@ internal sealed partial class BackchannelLogoutSender(
 
     public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
-    public async Task StopAsync(CancellationToken cancellationToken) => await _stopping.CancelAsync().ConfigureAwait(false);
+    /// <summary>
+    /// No new sends; the ones in flight are awaited until <paramref name="cancellationToken"/> (the host's shutdown timeout)
+    /// fires, then cancelled. Logouts waiting for a retry are dropped. Every logout dropped is logged with its client id.
+    /// </summary>
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        _stopRequested = true;
+        try
+        {
+            await Task.WhenAll(_inFlight.Values).WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Out of time: what still runs is cancelled below and logged as dropped.
+        }
+        finally
+        {
+            await _stopping.CancelAsync().ConfigureAwait(false);
+        }
+    }
 
-    public void Dispose() => _stopping.Dispose();
+    // The container may dispose it twice (as itself and as a hosted service).
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _stopRequested = true;
+        _stopping.Cancel();
+        _stopping.Dispose();
+        _firstAttempts.Dispose();
+    }
 
     private async Task FirstAttemptAsync(ClientDefinition client, string subject, string? sessionId, CancellationToken cancellationToken)
     {
-        if (await AttemptAsync(client, subject, sessionId, cancellationToken).ConfigureAwait(false) == Outcome.TryAgain)
+        if (!_firstAttempts.Wait(0))
+        {
+            if (Interlocked.Exchange(ref _full, 1) == 0)
+            {
+                LogBusy(logger, MaxConcurrentFirstAttempts);
+            }
+
+            try
+            {
+                using var both = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopping.Token);
+                await _firstAttempts.WaitAsync(both.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_stopping.IsCancellationRequested)
+            {
+                LogDropped(logger, client.ClientId);
+                return;
+            }
+            catch (OperationCanceledException exception)
+            {
+                // The caller went away while every slot was busy: the session still ends, so the logout is tried again
+                // later, as when the caller goes away during the attempt itself (never dropped).
+                LogFailed(logger, exception, client.ClientId);
+                ScheduleRetry(client, subject, sessionId, attempt: 0);
+                return;
+            }
+        }
+
+        Outcome outcome;
+        try
+        {
+            outcome = await AttemptAsync(client, subject, sessionId, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _firstAttempts.Release();
+            if (_firstAttempts.CurrentCount == MaxConcurrentFirstAttempts)
+            {
+                Volatile.Write(ref _full, 0);
+            }
+        }
+
+        if (outcome == Outcome.TryAgain)
         {
             ScheduleRetry(client, subject, sessionId, attempt: 0);
         }
@@ -185,6 +301,12 @@ internal sealed partial class BackchannelLogoutSender(
 
     private void ScheduleRetry(ClientDefinition client, string subject, string? sessionId, int attempt)
     {
+        if (_stopRequested)
+        {
+            LogDropped(logger, client.ClientId);
+            return;
+        }
+
         if (attempt >= Retries.Length)
         {
             LogGaveUp(logger, client.ClientId, Retries.Length + 1);
@@ -210,6 +332,7 @@ internal sealed partial class BackchannelLogoutSender(
         catch (OperationCanceledException)
         {
             Interlocked.Decrement(ref _waiting);
+            LogDropped(logger, client.ClientId);
             return;
         }
 
@@ -230,13 +353,15 @@ internal sealed partial class BackchannelLogoutSender(
     {
         if (_stopping.IsCancellationRequested)
         {
+            LogDropped(logger, client.ClientId);
             return Outcome.Done;
         }
 
         try
         {
             // The timeout is for the client's answer: signing the token (the first one loads the keys) doesn't count.
-            using var content = new FormUrlEncodedContent(new Dictionary<string, string> { ["logout_token"] = CreateLogoutToken(client.ClientId, subject, sessionId) });
+            var logoutToken = await CreateLogoutTokenAsync(client.ClientId, subject, sessionId, cancellationToken).ConfigureAwait(false);
+            using var content = new FormUrlEncodedContent(new Dictionary<string, string> { ["logout_token"] = logoutToken });
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopping.Token);
             timeout.CancelAfter(options.Value.BackchannelLogoutTimeout);
             using var response = await httpClientFactory.CreateClient(HttpClientName)
@@ -257,6 +382,7 @@ internal sealed partial class BackchannelLogoutSender(
         {
             if (_stopping.IsCancellationRequested)
             {
+                LogDropped(logger, client.ClientId);
                 return Outcome.Done;
             }
 
@@ -266,13 +392,21 @@ internal sealed partial class BackchannelLogoutSender(
         }
     }
 
-    internal string CreateLogoutToken(string audience, string subject, string? sessionId = null)
+    /// <summary>A signed logout token; a key that signs remotely (Key Vault) is awaited, not waited on.</summary>
+    internal async Task<string> CreateLogoutTokenAsync(string audience, string subject, string? sessionId, CancellationToken cancellationToken)
+    {
+        var handler = new JsonWebTokenHandler();
+        var descriptor = LogoutTokenDescriptor(audience, subject, sessionId);
+        return await RemoteTokenSigning.CreateTokenAsync(handler, descriptor, cancellationToken).ConfigureAwait(false) ?? handler.CreateToken(descriptor);
+    }
+
+    private SecurityTokenDescriptor LogoutTokenDescriptor(string audience, string subject, string? sessionId)
     {
         var now = time.GetUtcNow();
         var signingKeys = keys.GetSigningKeys();
         var signer = signingKeys.FirstOrDefault(key => key.ActivatesAt <= now) ?? signingKeys[^1];
 
-        return new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
+        return new SecurityTokenDescriptor
         {
             Issuer = options.Value.Issuer?.AbsoluteUri,
             Audience = audience,
@@ -286,7 +420,7 @@ internal sealed partial class BackchannelLogoutSender(
             Claims = new Dictionary<string, object> { ["events"] = new Dictionary<string, object> { [BackchannelLogoutEvent] = new Dictionary<string, object>() } },
             TokenType = "logout+jwt",
             SigningCredentials = new SigningCredentials(new RsaSecurityKey(signer.Key) { KeyId = signer.KeyId }, SecurityAlgorithms.RsaSha256),
-        });
+        };
     }
 
     [LoggerMessage(EventId = 8821, Level = LogLevel.Warning, Message = "Client {ClientId} refused a back-channel logout ({Status}).")]
@@ -300,6 +434,12 @@ internal sealed partial class BackchannelLogoutSender(
 
     [LoggerMessage(EventId = 8824, Level = LogLevel.Error, Message = "Too many back-channel logouts are waiting for a retry; client {ClientId} isn't tried again.")]
     private static partial void LogTooMany(ILogger logger, string clientId);
+
+    [LoggerMessage(EventId = 8825, Level = LogLevel.Warning, Message = "Back-channel logout to client {ClientId} dropped: the service is shutting down.")]
+    private static partial void LogDropped(ILogger logger, string clientId);
+
+    [LoggerMessage(EventId = 8826, Level = LogLevel.Warning, Message = "{Limit} back-channel logouts are being sent at once; more wait for a free slot.")]
+    private static partial void LogBusy(ILogger logger, int limit);
 }
 
 /// <summary>

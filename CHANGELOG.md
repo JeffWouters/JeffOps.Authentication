@@ -5,6 +5,39 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 
 ## [Unreleased]
 
+### Performance
+
+- **One Key Vault call per refresh, none per authorize** (PERF-AUTHN-2). While another provider (Key Vault) signs and
+  `TokenServer:LocalServerTokenSigning` is on (new option, default off), refresh tokens, authorization codes, device and
+  user codes are signed with HMAC-SHA512 under a key derived from the database
+  store's encryption key (`DatabaseKeyStore.GetServerTokenSigningKeys`), never published and accepted only for those token
+  types; access and ID tokens are pinned to the provider's key. Refresh tokens signed by the provider before the change
+  still redeem, and locally signed ones are accepted with the option off too (it is the kill switch). A remote signer (`IRemoteSigner`, implemented by the Key Vault key) is awaited instead of blocking a
+  thread, for tokens and logout tokens; the Key Vault key versions are read and refreshed asynchronously, at start
+  (`ITokenKeyProvider.LoadAsync`, default no-op). No ID token on a refresh that narrows the scope without `openid`, nor for
+  a client with `ClientDefinition.IdentityTokenOnRefresh` off (default on). A rollback to a version before this change
+  can't read the locally signed refresh tokens: their users sign in again. That is why local signing is opt-in
+  (`LocalServerTokenSigning`): ship with it off first, so the rollback target accepts both kinds.
+- **Store maintenance on one instance** (PERF-AUTHN-11, PERF-AUTHN-5). The sweep runs every five minutes (plus up to 30 s
+  at random) instead of every minute, and each sweep and prune pass runs on one instance only: the first to claim its row
+  in the new `MaintenanceLeases` table for the interval. A pass holds its lease until a deadline one interval ahead and is
+  stopped there, so passes never overlap; a pass that failed or was stopped hands the lease back and the next wake-up
+  runs it again. The batched deletes are ordered (no more EF warning 10102). New
+  indexes on the token and authorization tables' `CreationDate` (the prune) and `Subject` (finding a subject's clients),
+  built online where the edition can. SQL Server migration `StoreMaintenanceLeases`.
+- **Signing out answers at once** (PERF-AUTHN-V3). The clients holding a grant of the subject are found with one query
+  of distinct client ids (no tracked entities, no per-row lookups); the back-channel logouts of a single ended session
+  (sign-out, refresh-token reuse) are sent in the background with the same timeout and retries, so a slow client no
+  longer holds the sign-out page. Ending all of an account's sessions still waits for the first attempt. At most 32 first
+  attempts run at once (event 8826 when full). Stopping waits for the logouts in flight until the host's shutdown timeout,
+  then cancels them; every logout dropped because of shutdown, also one enqueued after stop, is logged with its client id
+  (event 8825). Nothing is stored.
+- **ETag on discovery and the key set** (PERF-AUTHN-9). Both carry an ETag (a hash of the document) next to the
+  five-minute `Cache-Control`; a request with a matching `If-None-Match` is answered 304 without a body.
+- **Cheaper starts** (PERF-AUTHN-12). With `migrateOnStartup`, every SQL Server persistence package reads the pending
+  migrations first and takes EF's migration lock only when one is pending. Seeding rewrites a scope only when configuration
+  changed it.
+
 ### Security
 
 - **Security events** (AZ-3). `SecurityEvents` (category `JeffOps.Authentication.SecurityEvents`, event ids 8861–8865)

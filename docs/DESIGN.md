@@ -569,6 +569,22 @@ authorization management API never treats a PAT-derived caller as Root.
   active keys than the ones loaded (another instance rotated). A key this instance can't decrypt is skipped and logged,
   never retired; when none of a kind can be decrypted, loading fails. Outside Development the Data Protection key ring
   must be persisted and encrypted at rest (`KeyManagementOptions.XmlRepository` and `XmlEncryptor`), or startup fails.
+- **Which key signs which token (PERF-AUTHN-2, 2026-12):** while another provider signs (Key Vault), access tokens and ID
+  tokens are pinned to its published key. With `LocalServerTokenSigning` on (default off), the tokens only this server reads
+  back (refresh tokens, authorization codes, device and user codes) are signed with HMAC-SHA512 under a key derived (HKDF-SHA512,
+  own label) from the database store's active encryption key, so it rotates, activates and retires with that key and every
+  instance that can decrypt a refresh token can check its signature. Those tokens are encrypted as before and bound to
+  their token-table row. The derived key is never a signing credential, never published, and accepted only for a token whose
+  signed `typ` header names one of those four types and whose payload has no `token_usage` (which OpenIddict reads as
+  the type in place of the header); for those, the provider's keys stay accepted too, so tokens signed
+  before the change keep working. Acceptance doesn't depend on the option: a deployment first ships with it off (the
+  build that accepts both kinds is then the rollback target), switches it on by configuration, and switching it off again
+  is the kill switch that refuses nothing issued. A rollback to a build without acceptance, once it is on, signs everyone
+  out. While the database signs everything, nothing changes. A key that signs remotely
+  (`IRemoteSigner`) is awaited, never waited on: the token handler builds the token twice, the first time to learn the
+  bytes to sign; the Key Vault key versions are read at start (`ITokenKeyProvider.LoadAsync`) and refreshed in the
+  background, both awaited. No ID token on a refresh that narrows the scope without `openid`, or for a client with
+  `IdentityTokenOnRefresh` off.
 
 ### 7.6 Session revalidation (kept as-is, generalised)
 

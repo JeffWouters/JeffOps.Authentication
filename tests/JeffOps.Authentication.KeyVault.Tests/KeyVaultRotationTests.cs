@@ -26,16 +26,16 @@ public sealed class KeyVaultRotationTests
         vault.Add("v2", clock.GetUtcNow());
         var changes = 0;
         a.KeysChanged += (_, _) => changes++;
-        a.Refresh();
+        await a.RefreshAsync(TestContext.Current.CancellationToken);
         a.GetSigningKeys().Select(key => key.KeyId).ShouldBe(["v2", "v1"]);
         Signer(a).ShouldBe("v1", "a new version is only published until the delay has passed");
         changes.ShouldBe(1);
         (await ValidatesAt(b, Sign(a))).ShouldBeTrue("B still publishes the version A signs with");
 
         // B looks within the delay; after it, A signs with the new version, which B publishes.
-        b.Refresh();
+        await b.RefreshAsync(TestContext.Current.CancellationToken);
         clock.Advance(Options().ActivationDelay);
-        a.Refresh();
+        await a.RefreshAsync(TestContext.Current.CancellationToken);
         Signer(a).ShouldBe("v2");
         changes.ShouldBe(2, "the clock alone changed the signer: listeners reload");
         (await ValidatesAt(b, Sign(a))).ShouldBeTrue();
@@ -57,7 +57,7 @@ public sealed class KeyVaultRotationTests
     }
 
     [Fact]
-    public void A_disabled_version_is_neither_published_nor_signs()
+    public async Task A_disabled_version_is_neither_published_nor_signs()
     {
         var clock = new ManualClock(DateTimeOffset.UtcNow);
         using var vault = new FakeVault();
@@ -68,14 +68,14 @@ public sealed class KeyVaultRotationTests
 
         // Key compromise: v1 is disabled in the vault; v2 signs at the next check although its delay hasn't passed.
         vault.Disable("v1");
-        provider.Refresh();
+        await provider.RefreshAsync(TestContext.Current.CancellationToken);
 
         provider.GetSigningKeys().Select(key => key.KeyId).ShouldBe(["v2"]);
         Signer(provider).ShouldBe("v2");
     }
 
     [Fact]
-    public void Versions_that_signed_within_the_overlap_stay_published_however_quickly_the_key_rotates()
+    public async Task Versions_that_signed_within_the_overlap_stay_published_however_quickly_the_key_rotates()
     {
         var clock = new ManualClock(DateTimeOffset.UtcNow);
         using var vault = new FakeVault();
@@ -89,8 +89,28 @@ public sealed class KeyVaultRotationTests
         Signer(provider).ShouldBe("v2");
 
         clock.Advance(Options().Overlap);
-        provider.Refresh();
+        await provider.RefreshAsync(TestContext.Current.CancellationToken);
         provider.GetSigningKeys().Select(key => key.KeyId).ShouldBe(["v3", "v2"], "v2 stopped signing less than the overlap ago");
+    }
+
+    [Fact]
+    public async Task The_versions_are_read_once_at_start_and_reading_the_keys_afterwards_never_reaches_the_vault()
+    {
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        using var vault = new FakeVault();
+        vault.Add("v1", clock.GetUtcNow().AddDays(-30));
+        ITokenKeyProvider provider = Provider(vault, clock);
+
+        await provider.LoadAsync(TestContext.Current.CancellationToken);
+        var calls = vault.Calls;
+        calls.ShouldBe(2, "one list and one open, awaited");
+        await provider.LoadAsync(TestContext.Current.CancellationToken);
+        for (var i = 0; i < 10; i++)
+        {
+            provider.GetSigningKeys().ShouldHaveSingleItem().KeyId.ShouldBe("v1");
+        }
+
+        vault.Calls.ShouldBe(calls, "requests read the loaded keys");
     }
 
     [Fact]
@@ -201,9 +221,19 @@ public sealed class KeyVaultRotationTests
             _versions[index] = _versions[index] with { Enabled = false };
         }
 
-        public IReadOnlyList<KeyVersion> List() => [.. _versions];
+        public int Calls { get; private set; }
 
-        public SigningKey Open(string version, DateTimeOffset activatesAt) => new(version, _keys[version], activatesAt);
+        public Task<IReadOnlyList<KeyVersion>> ListAsync(CancellationToken cancellationToken)
+        {
+            Calls++;
+            return Task.FromResult<IReadOnlyList<KeyVersion>>([.. _versions]);
+        }
+
+        public Task<SigningKey> OpenAsync(string version, DateTimeOffset activatesAt, CancellationToken cancellationToken)
+        {
+            Calls++;
+            return Task.FromResult(new SigningKey(version, _keys[version], activatesAt));
+        }
 
         public void Dispose()
         {

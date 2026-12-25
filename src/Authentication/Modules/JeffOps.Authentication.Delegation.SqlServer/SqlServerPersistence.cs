@@ -41,7 +41,17 @@ public static class DelegationSqlServerExtensions
 
     private sealed class MigrateDatabase(DelegationDbContext db) : IDelegationDatabaseInitializer
     {
-        public Task InitializeAsync(CancellationToken cancellationToken) => db.Database.MigrateAsync(cancellationToken);
+        /// <summary>
+        /// Applies pending migrations. When none is pending (every start but the first after a deploy with a migration), one
+        /// read of the history table and no migration lock (PERF-AUTHN-12).
+        /// </summary>
+        public async Task InitializeAsync(CancellationToken cancellationToken)
+        {
+            if ((await db.Database.GetPendingMigrationsAsync(cancellationToken).ConfigureAwait(false)).Any())
+            {
+                await db.Database.MigrateAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
     }
 }
 

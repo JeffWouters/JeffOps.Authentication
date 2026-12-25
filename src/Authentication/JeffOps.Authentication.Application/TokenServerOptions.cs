@@ -80,6 +80,15 @@ public sealed class TokenServerOptions
     public bool RequireDpopNonce { get; set; }
 
     /// <summary>
+    /// Whether the tokens only this server reads back (refresh tokens, authorization codes, device and user codes) are signed
+    /// with a local key derived from the database's encryption key while another provider (Key Vault) signs, instead of one
+    /// remote signature each (PERF-AUTHN-2). Tokens signed that way are accepted whatever this says, so turning it off again is
+    /// the kill switch: nothing issued is refused. A build from before local signing can't validate them, so once it is on, a
+    /// rollback to such a build signs everyone out. Default: false.
+    /// </summary>
+    public bool LocalServerTokenSigning { get; set; }
+
+    /// <summary>
     /// How long tokens and authorizations that can no longer be used (expired, redeemed, revoked, or of an ended
     /// authorization) are kept before they are pruned. Never less than <see cref="LongestSessionLifetime"/>: a redeemed refresh token
     /// stays while it could be presented, so its reuse is still recognised. Valid tokens are never pruned. Default: 14 days.
@@ -89,7 +98,7 @@ public sealed class TokenServerOptions
     /// <summary>
     /// How long the store keeps the short-lived entries anyone can make it write (pushed authorization requests, device and
     /// user codes, the state of a sign-in at an upstream provider) and authorization codes once they have expired. They are
-    /// deleted every minute, on this horizon rather than <see cref="PruneAfter"/>: nothing reads them after expiry, and no
+    /// deleted every five minutes, on this horizon rather than <see cref="PruneAfter"/>: nothing reads them after expiry, and no
     /// reuse check needs them (a code is single-use and lives minutes). At most 1 hour. Default: 5 minutes.
     /// </summary>
     public TimeSpan ShortLivedRetention { get; set; } = TimeSpan.FromMinutes(5);
@@ -101,9 +110,9 @@ public sealed class TokenServerOptions
     public TokenServerFeatures Features { get; } = new();
 
     /// <summary>
-    /// How often each instance prunes spent tokens and authorizations, starting within a minute of startup (at a random
-    /// moment, so instances don't prune together). Zero disables it, for hosts that prune them themselves; expired replay
-    /// entries and sessions are still deleted every minute. Default: 1 hour.
+    /// How often spent tokens and authorizations are pruned: one instance a time, the first to claim the pass, starting within
+    /// five minutes of startup. Zero disables it, for hosts that prune them themselves; expired replay entries and sessions
+    /// are still deleted every five minutes. Default: 1 hour.
     /// </summary>
     public TimeSpan PruneInterval { get; set; } = TimeSpan.FromHours(1);
 
@@ -287,6 +296,14 @@ public sealed class ClientDefinition
 
     /// <summary>Whether every token request must carry a DPoP proof, so tokens are bound to the client's key (RFC 9449). Default: false.</summary>
     public bool RequireDpop { get; set; }
+
+    /// <summary>
+    /// Whether a refresh gives this client a new ID token (OpenID Connect makes it optional). Off for a client that reads only
+    /// the access and refresh tokens of a refresh answer: one token less to sign and store per refresh. The authorization code
+    /// exchange always gives one (with <c>openid</c>), and a refresh that narrows the scope without <c>openid</c> never does.
+    /// Default: true.
+    /// </summary>
+    public bool IdentityTokenOnRefresh { get; set; } = true;
 
     /// <summary>
     /// External identities that may act as this client (workload identity federation): a token from a trusted issuer (a CI

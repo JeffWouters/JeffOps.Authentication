@@ -186,14 +186,22 @@ public static class AuthenticationServiceCollectionExtensions
                 server.AddEventHandler<OpenIddictServerEvents.ApplyConfigurationResponseContext>(handler => handler
                     .UseInlineHandler(context =>
                     {
-                        Cacheable(context.Transaction, context.Response.Error);
+                        if (Cacheable(context.Transaction, context.Response))
+                        {
+                            context.HandleRequest();
+                        }
+
                         return default;
                     })
                     .SetOrder(OpenIddict.Server.AspNetCore.OpenIddictServerAspNetCoreHandlers.ProcessJsonResponse<OpenIddictServerEvents.ApplyConfigurationResponseContext>.Descriptor.Order - 1));
                 server.AddEventHandler<OpenIddictServerEvents.ApplyJsonWebKeySetResponseContext>(handler => handler
                     .UseInlineHandler(context =>
                     {
-                        Cacheable(context.Transaction, context.Response.Error);
+                        if (Cacheable(context.Transaction, context.Response))
+                        {
+                            context.HandleRequest();
+                        }
+
                         return default;
                     })
                     .SetOrder(OpenIddict.Server.AspNetCore.OpenIddictServerAspNetCoreHandlers.ProcessJsonResponse<OpenIddictServerEvents.ApplyJsonWebKeySetResponseContext>.Descriptor.Order - 1));
@@ -237,6 +245,8 @@ public static class AuthenticationServiceCollectionExtensions
                     }));
 
                 BoundAccessTokens.Register(server);
+                ServerTokenSigning.Register(server);
+                server.AddEventHandler(RefreshIdentityTokens.Descriptor);
                 PushedAuthorizationDpop.Register(server);
                 PushedAuthorizationLimits.Register(server);
                 ProtocolRateLimits.Register(server);
@@ -298,14 +308,33 @@ public static class AuthenticationServiceCollectionExtensions
         return new AuthenticationBuilder(services, configuration);
     }
 
-    /// <summary>A successful discovery or key-set answer may be cached by anyone for five minutes.</summary>
-    private static void Cacheable(OpenIddictServerTransaction transaction, string? error)
+    /// <summary>
+    /// A successful discovery or key-set answer may be cached by anyone for five minutes, and carries an ETag (a hash of the
+    /// document) so a cache revalidates it with <c>If-None-Match</c> (PERF-AUTHN-9). True when the caller already has this
+    /// document: the answer is then 304 without a body, and the request is handled.
+    /// </summary>
+    internal static bool Cacheable(OpenIddictServerTransaction transaction, OpenIddict.Abstractions.OpenIddictResponse document)
     {
-        if (error is null && Microsoft.AspNetCore.OpenIddictServerAspNetCoreHelpers.GetHttpRequest(transaction)?.HttpContext.Response is { } response)
+        if (document.Error is not null || Microsoft.AspNetCore.OpenIddictServerAspNetCoreHelpers.GetHttpRequest(transaction)?.HttpContext is not { } http)
         {
-            response.Headers.CacheControl = "public, max-age=300";
-            response.Headers.Pragma = Microsoft.Extensions.Primitives.StringValues.Empty;
+            return false;
         }
+
+        var response = http.Response;
+        response.Headers.CacheControl = "public, max-age=300";
+        response.Headers.Pragma = Microsoft.Extensions.Primitives.StringValues.Empty;
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(document));
+        var etag = $"\"{Convert.ToBase64String(hash, 0, 16).TrimEnd('=').Replace('+', '-').Replace('/', '_')}\"";
+        response.Headers.ETag = etag;
+
+        var matches = http.Request.Headers.IfNoneMatch.Any(value => value is not null
+            && value.Split(',').Any(candidate => candidate.Trim() is var tag && (tag == etag || tag == "W/" + etag || tag == "*")));
+        if (matches)
+        {
+            response.StatusCode = Microsoft.AspNetCore.Http.StatusCodes.Status304NotModified;
+        }
+
+        return matches;
     }
 
     internal static void ApplyOptions(OpenIddictServerOptions server, TokenServerOptions options)

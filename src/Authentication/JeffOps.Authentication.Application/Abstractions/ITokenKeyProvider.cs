@@ -21,4 +21,20 @@ public interface ITokenKeyProvider
 
     /// <summary>Raised when the key set changes (rotation, retirement, activation); the server reloads without restarting (I4).</summary>
     event EventHandler? KeysChanged;
+
+    /// <summary>
+    /// Loads the keys without blocking a thread, before the server first reads them (at start). A provider that reaches a
+    /// remote service (Key Vault) does its first read here; the default does nothing and <see cref="GetSigningKeys"/> loads.
+    /// </summary>
+    ValueTask LoadAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
+}
+
+/// <summary>
+/// An RSA key whose private operation happens remotely (Key Vault, an HSM) and can be awaited: the token server signs through
+/// <see cref="SignHashAsync"/> instead of blocking a thread on <see cref="RSA.SignHash(byte[], HashAlgorithmName, RSASignaturePadding)"/>.
+/// </summary>
+public interface IRemoteSigner
+{
+    /// <summary>Signs <paramref name="hash"/> remotely.</summary>
+    Task<byte[]> SignHashAsync(byte[] hash, HashAlgorithmName hashAlgorithm, RSASignaturePadding padding, CancellationToken cancellationToken);
 }

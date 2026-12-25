@@ -8,6 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Tokens;
 
 namespace JeffOps.Authentication.Infrastructure.Keys;
 
@@ -98,6 +99,20 @@ public sealed partial class DatabaseKeyStore(
     }
 
     /// <summary>
+    /// The keys that sign the tokens only this server reads back (refresh tokens, authorization codes, device and user codes)
+    /// while another provider (Key Vault) signs the tokens others validate: the one that signs now first, the others only
+    /// validate. Each is derived (HKDF-SHA512) from an encryption key, so it rotates, activates and retires with it, and every
+    /// instance that can read a refresh token can check its signature. Symmetric: never published, and never accepted for
+    /// any other token type (<see cref="Server.ServerTokenSigning"/>).
+    /// </summary>
+    public IReadOnlyList<SymmetricSecurityKey> GetServerTokenSigningKeys()
+    {
+        var keys = Current().Encryption;
+        var active = Active(keys, time.GetUtcNow());
+        return active is null ? [] : [.. keys.Where(key => key != active).Prepend(active).Select(key => key.ServerSigning)];
+    }
+
+    /// <summary>
     /// Whether the database signs tokens: no other signing key provider is registered. Asked once, when the keys are first
     /// loaded (the provider is a singleton by then).
     /// </summary>
@@ -177,7 +192,7 @@ public sealed partial class DatabaseKeyStore(
             var snapshot = new Snapshot(
                 [.. signing.OrderByDescending(pair => pair.Stored.CreatedAt).Select(pair => new SigningKey(pair.Stored.KeyId, pair.Key, pair.Stored.ActivatesAt))],
                 [.. retiring.OrderByDescending(pair => pair.Stored.CreatedAt).Select(pair => new SigningKey(pair.Stored.KeyId, pair.Key, pair.Stored.ActivatesAt))],
-                [.. encryption.OrderByDescending(pair => pair.Stored.CreatedAt).Select(pair => new EncryptionKey(pair.Stored.KeyId, pair.Key, pair.Stored.ActivatesAt))],
+                [.. encryption.OrderByDescending(pair => pair.Stored.CreatedAt).Select(pair => new EncryptionKey(pair.Stored.KeyId, pair.Key, pair.Stored.ActivatesAt, ServerSigningKey(pair.Stored.KeyId, pair.Key)))],
                 stored.Select(key => key.KeyId).Concat(signing.Concat(encryption).Select(pair => pair.Stored.KeyId)).ToHashSet(StringComparer.Ordinal));
             Volatile.Write(ref _announced, Announcement(snapshot, now));
 
@@ -189,7 +204,53 @@ public sealed partial class DatabaseKeyStore(
 
     private sealed record Snapshot(IReadOnlyList<SigningKey> Signing, IReadOnlyList<SigningKey> Retiring, IReadOnlyList<EncryptionKey> Encryption, HashSet<string> KeyIds);
 
-    private sealed record EncryptionKey(string KeyId, RSA Key, DateTimeOffset ActivatesAt);
+    private sealed record EncryptionKey(string KeyId, RSA Key, DateTimeOffset ActivatesAt, SymmetricSecurityKey ServerSigning);
+
+    /// <summary>The label that separates the derived signing key from the encryption key it comes from.</summary>
+    private static readonly byte[] ServerSigningInfo = "JeffOps.Authentication.ServerTokenSigning.v1"u8.ToArray();
+
+    /// <summary>
+    /// The server-token signing key derived from encryption key <paramref name="keyId"/>: HKDF-SHA512 over its private key's
+    /// canonical components (D, P and Q, each left-padded to a fixed length from the modulus), 512 bits, for HMAC-SHA512. Not over
+    /// an encoding such as PKCS#8, which may differ between platforms and imports of the same key. Never leaves the process; its
+    /// key id names the encryption key it comes from.
+    /// </summary>
+    internal static SymmetricSecurityKey ServerSigningKey(string keyId, RSA key)
+    {
+        var parameters = key.ExportParameters(includePrivateParameters: true);
+        var modulus = parameters.Modulus!.Length;
+        var half = (modulus + 1) / 2;
+        var material = new byte[modulus + (2 * half)];
+        try
+        {
+            Place(parameters.D!, material.AsSpan(0, modulus));
+            Place(parameters.P!, material.AsSpan(modulus, half));
+            Place(parameters.Q!, material.AsSpan(modulus + half, half));
+            return new SymmetricSecurityKey(HKDF.DeriveKey(HashAlgorithmName.SHA512, material, 64, salt: [], info: ServerSigningInfo)) { KeyId = $"{keyId}.server" };
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(material);
+            CryptographicOperations.ZeroMemory(parameters.D);
+            CryptographicOperations.ZeroMemory(parameters.P);
+            CryptographicOperations.ZeroMemory(parameters.Q);
+            CryptographicOperations.ZeroMemory(parameters.DP);
+            CryptographicOperations.ZeroMemory(parameters.DQ);
+            CryptographicOperations.ZeroMemory(parameters.InverseQ);
+        }
+
+        // Big-endian, right-aligned in its fixed-length slot (leading zero bytes stripped by one export are restored here).
+        static void Place(byte[] value, Span<byte> slot)
+        {
+            var significant = value.AsSpan().TrimStart((byte)0);
+            if (significant.Length > slot.Length)
+            {
+                throw new CryptographicException("An RSA private key component is longer than its modulus allows.");
+            }
+
+            significant.CopyTo(slot[(slot.Length - significant.Length)..]);
+        }
+    }
 
     private List<(StoredKey Stored, RSA Key)> Readable(List<StoredKey> stored, KeyUse use, out int unreadable)
     {

@@ -55,6 +55,52 @@ public sealed class DiscoveryTests
         response.Headers.CacheControl.NoStore.ShouldBeFalse();
         response.Headers.CacheControl.MaxAge.ShouldBe(TimeSpan.FromMinutes(5));
     }
+
+    [Theory]
+    [InlineData(".well-known/openid-configuration")]
+    [InlineData(".well-known/jwks")]
+    public async Task A_cache_holding_the_current_document_is_answered_304_without_a_body(string path)
+    {
+        await using var server = await TokenServerHost.StartAsync();
+        var ct = TestContext.Current.CancellationToken;
+        using var first = await server.Client.GetAsync(new Uri(path, UriKind.Relative), ct);
+        var etag = first.Headers.ETag.ShouldNotBeNull();
+
+        using var current = new HttpRequestMessage(HttpMethod.Get, path);
+        current.Headers.IfNoneMatch.Add(etag);
+        using var revalidated = await server.Client.SendAsync(current, ct);
+        revalidated.StatusCode.ShouldBe(HttpStatusCode.NotModified);
+        (await revalidated.Content.ReadAsByteArrayAsync(ct)).ShouldBeEmpty();
+        revalidated.Headers.CacheControl!.MaxAge.ShouldBe(TimeSpan.FromMinutes(5));
+
+        using var stale = new HttpRequestMessage(HttpMethod.Get, path);
+        stale.Headers.IfNoneMatch.Add(new System.Net.Http.Headers.EntityTagHeaderValue("\"something-else\""));
+        using var refetched = await server.Client.SendAsync(stale, ct);
+        refetched.StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await refetched.Content.ReadAsStringAsync(ct)).ShouldBe(await first.Content.ReadAsStringAsync(ct));
+    }
+
+    [Fact]
+    public async Task The_key_set_s_etag_changes_when_a_key_is_published()
+    {
+        await using var server = await TokenServerHost.StartAsync();
+        var ct = TestContext.Current.CancellationToken;
+        async Task<string> ETagAsync(string path)
+        {
+            using var response = await server.Client.GetAsync(new Uri(path, UriKind.Relative), ct);
+            return response.Headers.ETag.ShouldNotBeNull().Tag;
+        }
+
+        var before = await ETagAsync(".well-known/jwks");
+        (await ETagAsync(".well-known/openid-configuration")).ShouldNotBe(before, "a hash of each document");
+        (await ETagAsync(".well-known/jwks")).ShouldBe(before, "the same document, the same tag");
+
+        server.Time.Advance(TimeSpan.FromDays(31));
+        await Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetServices<Microsoft.Extensions.Hosting.IHostedService>(server.Services).OfType<JeffOps.Authentication.Infrastructure.Keys.KeyRotationService>().Single()
+            .RotateOnceAsync(ct);
+
+        (await ETagAsync(".well-known/jwks")).ShouldNotBe(before, "a new key is published");
+    }
 }
 
 public sealed class ClientCredentialsTests
@@ -299,12 +345,18 @@ public sealed class AuthorizationCodeTests
     }
 }
 
-public sealed class RefreshTests
+public class RefreshTests
 {
+    /// <summary>Which keys the servers of these tests sign with; the local-signing run overrides it (review M3).</summary>
+    protected virtual ServerKeys Keys => ServerKeys.Database;
+
+    private Task<TokenServerHost> StartAsync(Dictionary<string, string?>? overrides = null) =>
+        TokenServerHost.StartAsync(overrides, keys: Keys);
+
     [Fact]
     public async Task Refreshing_rebuilds_claims_from_live_state()
     {
-        await using var server = await TokenServerHost.StartAsync();
+        await using var server = await StartAsync();
         var account = await server.CreateAccountAsync();
         var tenant = server.Tenants.AddMembership(account.Id);
         var tokens = await server.SignInAsync(account.Id);
@@ -321,7 +373,7 @@ public sealed class RefreshTests
     [Fact]
     public async Task A_disabled_account_can_no_longer_refresh()
     {
-        await using var server = await TokenServerHost.StartAsync();
+        await using var server = await StartAsync();
         var account = await server.CreateAccountAsync();
         var tokens = await server.SignInAsync(account.Id);
         await server.WithAccountAsync(account.Id, existing => existing.Disable(server.Time.GetUtcNow()));
@@ -337,7 +389,7 @@ public sealed class RefreshTests
     [Fact]
     public async Task A_removed_membership_ends_the_session_in_that_tenant()
     {
-        await using var server = await TokenServerHost.StartAsync();
+        await using var server = await StartAsync();
         var account = await server.CreateAccountAsync();
         server.Tenants.AddMembership(account.Id);
         var tokens = await server.SignInAsync(account.Id);
@@ -351,7 +403,7 @@ public sealed class RefreshTests
     [Fact]
     public async Task The_absolute_session_lifetime_is_not_extended_by_refreshing()
     {
-        await using var server = await TokenServerHost.StartAsync();
+        await using var server = await StartAsync();
         var account = await server.CreateAccountAsync();
         var tokens = await server.SignInAsync(account.Id);
 
@@ -370,7 +422,7 @@ public sealed class RefreshTests
     [InlineData("01:00:00", 2, false)]
     public async Task A_client_s_own_session_lifetime_decides_when_its_sessions_end(string lifetime, int hoursLater, bool refreshes)
     {
-        await using var server = await TokenServerHost.StartAsync(new() { ["JeffOps:TokenServer:Clients:0:SessionLifetime"] = lifetime });
+        await using var server = await StartAsync(new() { ["JeffOps:TokenServer:Clients:0:SessionLifetime"] = lifetime });
         var account = await server.CreateAccountAsync();
         var tokens = await server.SignInAsync(account.Id);
 
@@ -382,7 +434,7 @@ public sealed class RefreshTests
 
     [Fact]
     public async Task A_client_s_session_lifetime_must_be_positive() =>
-        (await Should.ThrowAsync<Microsoft.Extensions.Options.OptionsValidationException>(() => TokenServerHost.StartAsync(new()
+        (await Should.ThrowAsync<Microsoft.Extensions.Options.OptionsValidationException>(() => StartAsync(new()
         {
             ["JeffOps:TokenServer:Clients:0:SessionLifetime"] = "00:00:00",
         }))).Message.ShouldContain("SessionLifetime");
@@ -390,7 +442,7 @@ public sealed class RefreshTests
     [Fact]
     public async Task A_directory_outage_is_a_server_error_not_a_sign_out()
     {
-        await using var server = await TokenServerHost.StartAsync();
+        await using var server = await StartAsync();
         var account = await server.CreateAccountAsync();
         server.Tenants.AddMembership(account.Id);
         var tokens = await server.SignInAsync(account.Id);
@@ -405,7 +457,7 @@ public sealed class RefreshTests
     [Fact]
     public async Task A_reused_refresh_token_is_refused()
     {
-        await using var server = await TokenServerHost.StartAsync();
+        await using var server = await StartAsync();
         var account = await server.CreateAccountAsync();
         var tokens = await server.SignInAsync(account.Id);
 

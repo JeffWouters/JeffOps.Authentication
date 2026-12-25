@@ -30,6 +30,9 @@ public sealed class AuthenticationDbContext(DbContextOptions<AuthenticationDbCon
     /// <summary>One-time values seen (DPoP proofs, SAML assertions), shared by every instance of the token server.</summary>
     public DbSet<Server.ReplayEntry> ReplayEntries => Set<Server.ReplayEntry>();
 
+    /// <summary>When each store maintenance pass last ran, so one instance runs it per interval.</summary>
+    public DbSet<Server.MaintenanceLease> MaintenanceLeases => Set<Server.MaintenanceLease>();
+
     /// <summary>Sign-in sessions ended by signing out, kept while their tokens could still be refreshed.</summary>
     public DbSet<Server.EndedSession> EndedSessions => Set<Server.EndedSession>();
 
@@ -54,6 +57,19 @@ public sealed class AuthenticationDbContext(DbContextOptions<AuthenticationDbCon
         // scans the whole table, refresh tokens and all.
         modelBuilder.Entity<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreToken>()
             .HasIndex(token => new { token.Type, token.ExpirationDate });
+
+        // The hourly prune selects by creation date (PERF-AUTHN-5), and signing out and ending an account's sessions find the
+        // clients by subject (PERF-AUTHN-V3): both scanned the tables without these.
+        modelBuilder.Entity<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreToken>(token =>
+        {
+            token.HasIndex(entity => entity.CreationDate);
+            token.HasIndex(entity => entity.Subject);
+        });
+        modelBuilder.Entity<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreAuthorization>(authorization =>
+        {
+            authorization.HasIndex(entity => entity.CreationDate);
+            authorization.HasIndex(entity => entity.Subject);
+        });
 
         modelBuilder.Entity<Account>(account =>
         {
@@ -127,6 +143,13 @@ public sealed class AuthenticationDbContext(DbContextOptions<AuthenticationDbCon
             entry.HasKey(entity => entity.Key);
             entry.Property(entity => entity.Key).HasMaxLength(100);
             entry.HasIndex(entity => entity.ExpiresAtUnixMs);
+        });
+
+        modelBuilder.Entity<Server.MaintenanceLease>(lease =>
+        {
+            lease.ToTable("MaintenanceLeases");
+            lease.HasKey(entity => entity.Name);
+            lease.Property(entity => entity.Name).HasMaxLength(100);
         });
 
         modelBuilder.Entity<Server.EndedSession>(session =>
