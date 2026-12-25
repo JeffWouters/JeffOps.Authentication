@@ -73,9 +73,10 @@ public sealed class FederationTests
     }
 
     [Fact]
-    public async Task Sign_ins_started_upstream_are_limited_per_address_and_in_all()
+    public async Task Sign_ins_started_upstream_are_limited_per_address_only_and_store_nothing()
     {
-        // Each challenge stores the sign-in's state: bounded per address, and from all addresses together (D34).
+        // Nothing is stored for an upstream sign-in (its state travels with the browser), so there is no budget across
+        // addresses for a few callers to use up; one address, an IPv6 caller by its /48, is held to a few a minute (D34).
         await using var upstream = await StartUpstreamAsync();
         await using var downstream = await StartDownstreamAsync(
             upstream,
@@ -83,26 +84,67 @@ public sealed class FederationTests
             {
                 ["JeffOps:TokenServer:Federation:OpenRegistration"] = "true",
                 ["JeffOps:RateLimiting:UpstreamSignInsPerAddress:PermitLimit"] = "2",
-                ["JeffOps:RateLimiting:UpstreamSignIns:PermitLimit"] = "3",
             },
             configure: builder => builder.Services.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter, RateLimitTests.AddressFromHeaderFilter>());
+        var tokensBefore = await TokenRowsAsync(downstream);
 
-        async Task<HttpStatusCode> StartFromAsync(string address)
+        async Task<HttpResponseMessage> StartFromAsync(string address)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, "signin/upstream?returnUrl=%2F");
+            using var request = new HttpRequestMessage(HttpMethod.Get, "signin/upstream?returnUrl=%2Fdone");
             request.Headers.Add(RateLimitTests.AddressHeader, address);
-            using var response = await downstream.Client.SendAsync(request, TestContext.Current.CancellationToken);
-            return response.StatusCode;
+            return await downstream.Client.SendAsync(request, TestContext.Current.CancellationToken);
         }
 
-        (await StartFromAsync("203.0.113.1")).ShouldBe(HttpStatusCode.Redirect);
-        (await StartFromAsync("203.0.113.1")).ShouldBe(HttpStatusCode.Redirect);
-        (await StartFromAsync("203.0.113.1")).ShouldBe(HttpStatusCode.TooManyRequests, "per address");
-        (await StartFromAsync("203.0.113.2")).ShouldBe(HttpStatusCode.Redirect);
-        (await StartFromAsync("203.0.113.3")).ShouldBe(HttpStatusCode.TooManyRequests, "all addresses together");
+        (await StartFromAsync("2001:db8:1:1::1")).Headers.Location!.Host.ShouldBe("upstream.test");
+        (await StartFromAsync("2001:db8:1:2::1")).Headers.Location!.Host.ShouldBe("upstream.test");
+
+        // A person is at the other end: back to the login page, which asks them to try again shortly.
+        using var busy = await StartFromAsync("2001:db8:1:ffff::1");
+        busy.StatusCode.ShouldBe(HttpStatusCode.Redirect, "the same /48");
+        busy.Headers.Location!.OriginalString.ShouldBe("/account/login?returnUrl=%2Fdone&error=busy");
+        busy.Headers.RetryAfter.ShouldNotBeNull();
+
+        for (var i = 0; i < 20; i++)
+        {
+            (await StartFromAsync($"203.0.113.{i}")).Headers.Location!.Host.ShouldBe("upstream.test", $"address {i}: others aren't held up");
+        }
+
+        (await TokenRowsAsync(downstream)).ShouldBe(tokensBefore, "no state is stored for a sign-in started upstream");
 
         downstream.Time.Advance(TimeSpan.FromMinutes(1));
-        (await StartFromAsync("203.0.113.3")).ShouldBe(HttpStatusCode.Redirect);
+        (await StartFromAsync("2001:db8:1:ffff::1")).Headers.Location!.Host.ShouldBe("upstream.test");
+    }
+
+    [Fact]
+    public async Task A_provider_s_answer_signs_in_once_without_a_stored_state()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream);
+        var upstreamAccount = (await upstream.CreateAccountAsync("lin@upstream.example")).Id;
+        using var browser = new Browser(downstream);
+
+        var challenge = await browser.GetAsync(downstream, "signin/upstream?returnUrl=%2Fdone");
+        using var authorize = new HttpRequestMessage(HttpMethod.Get, challenge.Headers.Location!.PathAndQuery);
+        authorize.Headers.Add(HeaderSignIn.Header, $"{upstreamAccount}|pwd,mfa|{upstream.Time.GetUtcNow().ToUnixTimeSeconds()}");
+        var answer = (await upstream.Client.SendAsync(authorize, TestContext.Current.CancellationToken)).Headers.Location!;
+
+        (await BackFromProviderAsync(downstream, browser, answer)).Headers.Location!.OriginalString.ShouldBe("/done");
+
+        // The same answer again, from the same browser: the state isn't stored, but the sign-in doesn't happen twice.
+        var replayed = await BackFromProviderAsync(downstream, browser, answer);
+        replayed.Headers.Location?.OriginalString.ShouldNotBe("/done");
+
+        // And from another browser, without the first one's request forgery protection cookie.
+        using var stranger = new Browser(downstream);
+        var elsewhere = await BackFromProviderAsync(downstream, stranger, answer);
+        elsewhere.Headers.Location?.OriginalString.ShouldNotBe("/done");
+    }
+
+    private static async Task<int> TokenRowsAsync(TokenServerHost host)
+    {
+        await using var scope = host.Services.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<Infrastructure.Persistence.AuthenticationDbContext>()
+            .Set<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreToken>().CountAsync(TestContext.Current.CancellationToken);
     }
 
     /// <summary>Plays the browser: follows the redirects between the two servers, carrying each one's cookies.</summary>

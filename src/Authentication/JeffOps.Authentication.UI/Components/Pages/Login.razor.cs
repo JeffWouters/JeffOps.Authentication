@@ -31,6 +31,7 @@ public sealed partial class Login
         ["reauthentication_required"] = "This application asked you to sign in again, and your sign-in provider didn't. Try again.",
         ["too_many_requests"] = "Too many sign-in attempts. Wait a minute and try again.",
         ["provider_not_allowed"] = "Sign in with one of the options below for this application.",
+        ["busy"] = "Many sign-ins were started from your network just now. Wait a minute and try again.",
     };
 
     /// <summary>

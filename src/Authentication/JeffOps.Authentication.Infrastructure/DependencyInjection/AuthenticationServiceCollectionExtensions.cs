@@ -198,6 +198,7 @@ public static class AuthenticationServiceCollectionExtensions
                 PushedAuthorizationLimits.Register(server);
                 ProtocolRateLimits.Register(server);
                 ProtocolRateLimits.RegisterAuthenticatedClients(server);
+                ProtocolRateLimits.RegisterStoringBudgets(server);
                 ClientAssertionReplay.Register(server);
                 server.UseAspNetCore()
                     .EnableAuthorizationEndpointPassthrough()

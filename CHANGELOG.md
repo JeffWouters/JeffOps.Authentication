@@ -16,25 +16,32 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
   `TokenServer:Par:MaxParametersBytes` (default 8,192, 1,024–65,536) and its `state` to `TokenServer:Par:MaxStateLength`
   characters (default 512, 64–4,096; OpenIddict-based clients need about 2,048) (`invalid_request` above that); the
   parameters are counted in UTF-8 bytes, `state` in UTF-16 characters. An index on the tokens' (`Type`,
-  `ExpirationDate`) serves the sweep (SQL Server migration `TokenSweepIndex`). `signin/{provider}`, `account/login/discover` and
+  `ExpirationDate`) serves the sweep (SQL Server migration `TokenSweepIndex`, built online where the edition allows).
+  `signin/{provider}`, `account/login/discover` and
   `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256: 400, or at `connect/authorize`
   an `invalid_request` error for the client.
 - **PAR is opt-in per client** (`ClientDefinition.AllowPushedAuthorization`; `RequirePushedAuthorization` implies it).
   **Breaking:** a code-flow client no longer gets the PAR permission by default, and while no client may push,
   `connect/par` isn't served or advertised.
-- **Per-client protocol limits** (D34): every request naming a client counts per client and caller address, whatever
-  credentials it carries, so callers naming a public client can't lock out its users. A confidential client's own bucket
-  counts in addition only at the endpoints where OpenIddict authenticates clients (token, introspection, revocation,
-  PAR, device authorization), and only once a secret was checked or an assertion validated: a forged Basic header
-  elsewhere neither skips counting nor uses up the real client's permits. The client-and-address bucket has its own
-  limit, `ProtocolPerClientAddress` (300 a minute, below the 600 per address). A client id that isn't configured or is
-  longer than 200 characters counts as one unknown client, and email addresses over 256 characters share one partition
-  per address: a request can no longer make the limiter keep a key of its choosing (a megabyte-long `client_id` was one).
-  New budgets from all addresses together for what anonymous callers make the store keep: `StoringPerPublicClient` (60 a
-  minute, a public client's pushed and device requests) and `UpstreamSignIns` (300 a minute, plus 30 per address,
-  `signin/{provider}`); the arithmetic is in DESIGN.md §7.3.2.
-- With a module switched off, its enterprise routes refuse registering a provider or creating a SCIM token (404). 429 answers are logged once per window and limit (event 8805,
-  `rate_limit_refused`), not per request.
+- **Per-client protocol limits** (D34): every protocol request counts per client and caller address, whatever
+  credentials it carries (`ProtocolPerClientAddress`, 300 a minute, below the 600 per address), so callers naming a
+  public client can't lock out its users. A request naming no client, an unknown one, or one longer than 200 characters
+  counts as the one unknown client; where clients are authenticated, a Basic header that can't be read is refused with
+  400. A confidential client's own bucket counts in addition only at the endpoints where OpenIddict authenticates clients
+  (token, introspection, revocation, PAR, device authorization), and only once a secret was checked or an assertion
+  validated: a forged Basic header elsewhere neither skips counting nor uses up the real client's permits. A confidential
+  client is held to `ProtocolPerClientAddress` from each of its addresses too: raise it for a busy BFF behind one address.
+- **Bounded limiter memory**: partitions are kept by a 128-bit hash of their name; values over 320 characters (email
+  addresses) count by their SHA-256. A megabyte-long `client_id` or email address no longer makes the limiter keep it.
+- **What anonymous callers make the store keep** (D32, D34): a public client's pushed and device requests count per
+  client and address first (`StoringPerClientAddress`, 10 a minute), then, once OpenIddict found them valid and just before
+  they are stored, from all addresses together (`StoringPerPublicClient`, 60 a minute); a full limiter refuses new
+  partitions of these limits. Upstream OIDC sign-ins no longer store their state (the OpenIddict client's token storage is
+  disabled, as in the BFF; the state travels in the protected state parameter), so `signin/{provider}` has only a limit
+  per address (`UpstreamSignInsPerAddress`, 10 a minute, IPv6 by /48), answered by the login page (`error=busy`,
+  `Retry-After`). The arithmetic is in DESIGN.md §7.3.2.
+- With a module switched off, its enterprise routes refuse registering a provider or creating a SCIM token (404).
+- 429 answers are logged once per window and limit (event 8805, `rate_limit_refused`), not per request.
 
 ### Added
 

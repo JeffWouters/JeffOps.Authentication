@@ -149,10 +149,11 @@ public sealed class RateLimitTests
     }
 
     [Fact]
-    public async Task What_a_public_client_stores_is_limited_from_all_addresses_together()
+    public async Task What_a_public_client_stores_is_limited_per_address_then_from_all_addresses_together()
     {
         await using var host = await TokenServerHost.StartAsync(new()
         {
+            ["JeffOps:RateLimiting:StoringPerClientAddress:PermitLimit"] = "2",
             ["JeffOps:RateLimiting:StoringPerPublicClient:PermitLimit"] = "3",
             ["JeffOps:TokenServer:Clients:3:ClientId"] = "tv",
             ["JeffOps:TokenServer:Clients:3:Kind"] = "Public",
@@ -160,20 +161,81 @@ public sealed class RateLimitTests
             ["JeffOps:TokenServer:Clients:3:Scopes:0"] = "openid",
         }, first: AddressFromHeader);
 
-        HttpRequestMessage Device() => new(HttpMethod.Post, "connect/device")
+        HttpRequestMessage Device(string scope = "openid") => new(HttpMethod.Post, "connect/device")
         {
-            Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["client_id"] = "tv", ["scope"] = "openid" }),
+            Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["client_id"] = "tv", ["scope"] = scope }),
         };
 
-        for (var i = 0; i < 3; i++)
+        // Requests OpenIddict refuses store nothing, and use up nothing of the client's budget from all addresses.
+        for (var i = 0; i < 5; i++)
         {
-            (await SendFromAsync(host, $"203.0.113.{i}", Device())).ShouldBe(HttpStatusCode.OK, $"request {i}");
+            (await SendFromAsync(host, $"192.0.2.{i}", Device(scope: "not-a-scope"))).ShouldBe(HttpStatusCode.BadRequest, $"invalid {i}");
         }
 
+        // One address gets its own share, not the client's whole budget.
+        (await SendFromAsync(host, "203.0.113.1", Device())).ShouldBe(HttpStatusCode.OK);
+        (await SendFromAsync(host, "203.0.113.1", Device())).ShouldBe(HttpStatusCode.OK);
+        (await SendFromAsync(host, "203.0.113.1", Device())).ShouldBe(HttpStatusCode.TooManyRequests, "this address's share is used up");
+        (await SendFromAsync(host, "203.0.113.2", Device())).ShouldBe(HttpStatusCode.OK);
         (await SendFromAsync(host, "198.51.100.7", Device())).ShouldBe(HttpStatusCode.TooManyRequests, "a new address, but the client's budget is used up");
 
         host.Time.Advance(TimeSpan.FromMinutes(1));
         (await SendFromAsync(host, "198.51.100.7", Device())).ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task Requests_naming_no_client_or_an_unreadable_one_are_counted_or_refused()
+    {
+        await using var host = await TokenServerHost.StartAsync(Limits(2), first: AddressFromHeader);
+
+        HttpRequestMessage WithBasic(HttpRequestMessage request, string parameter)
+        {
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", parameter);
+            return request;
+        }
+
+        // Where clients are authenticated, a Basic header that can't be read is refused.
+        foreach (var unreadable in new[] { new string('A', 2048), "abc", Convert.ToBase64String("no-separator"u8.ToArray()) })
+        {
+            using var refused = WithBasic(Token(new() { ["grant_type"] = "client_credentials" }), unreadable);
+            refused.Headers.Add(AddressHeader, "192.0.2.1");
+            using var response = await host.Client.SendAsync(refused, TestContext.Current.CancellationToken);
+            response.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+            (await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken)).ShouldContain("invalid_request");
+        }
+
+        // Elsewhere, and without any client named, requests count as the unknown client's.
+        HttpRequestMessage UserInfo() => new(HttpMethod.Get, "connect/userinfo");
+        (await SendFromAsync(host, "203.0.113.9", UserInfo())).ShouldNotBe(HttpStatusCode.TooManyRequests);
+        (await SendFromAsync(host, "203.0.113.9", WithBasic(Authorize(), new string('A', 2048)))).ShouldNotBe(HttpStatusCode.TooManyRequests);
+        (await SendFromAsync(host, "203.0.113.9", UserInfo())).ShouldBe(HttpStatusCode.TooManyRequests);
+    }
+
+    [Fact]
+    public void A_full_limiter_refuses_new_partitions_of_limits_on_what_is_stored()
+    {
+        var limiter = new RequestRateLimiter(new FakeTimeProvider(new DateTimeOffset(2026, 12, 25, 12, 0, 0, TimeSpan.Zero)));
+        var limit = new RateLimit(1, TimeSpan.FromMinutes(1));
+        for (var i = 0; i < RequestRateLimiter.MaxPartitions; i++)
+        {
+            limiter.TryAcquire(limit, $"p{i}", out _).ShouldBeTrue();
+        }
+
+        limiter.TryAcquire(limit, "new", out _).ShouldBeTrue("other limits let it through uncounted");
+        limiter.TryAcquire(limit, "new", out _, refuseWhenFull: true).ShouldBeFalse();
+        limiter.TryAcquire(limit, "p0", out _, refuseWhenFull: true).ShouldBeFalse("a partition already counted still counts");
+    }
+
+    [Fact]
+    public void Long_values_count_on_their_own_by_their_hash()
+    {
+        var at320 = new string('a', 310) + "@b.example";
+        RateLimitPartitions.Bounded("mail-recipient", at320).ShouldBe(RateLimitPartitions.For("mail-recipient", at320));
+
+        var one = RateLimitPartitions.Bounded("mail-recipient", new string('a', 1024 * 1024) + "@b.example");
+        var other = RateLimitPartitions.Bounded("mail-recipient", new string('a', 1024 * 1024) + "@c.example");
+        one.ShouldNotBe(other);
+        one.Length.ShouldBeLessThan(100);
     }
 
     private static Dictionary<string, string?> Limits(int perClient) => new()

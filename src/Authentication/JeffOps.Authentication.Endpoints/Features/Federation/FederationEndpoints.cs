@@ -135,9 +135,9 @@ internal static partial class FederationEndpoints
             }
         }
 
-        // The challenge stores the sign-in's state (a row until it is swept), for anyone who asks: bounded per address and in
-        // all (RateLimitOptions.UpstreamSignIns, D34). Tenant providers keep their state in a cookie instead.
-        if (UpstreamLimited(context) is { } limited)
+        // Anyone may start one, and each costs a round trip to the provider: bounded per address (D34). Nothing is stored for
+        // it, so there is no budget across addresses for a few callers to use up. Tenant providers keep their state in a cookie.
+        if (UpstreamLimited(context, LocalOrRoot(returnUrl)) is { } limited)
         {
             return limited;
         }
@@ -145,7 +145,7 @@ internal static partial class FederationEndpoints
         return Results.Challenge(properties, [OpenIddictClientAspNetCoreDefaults.AuthenticationScheme]);
     }
 
-    private static IResult? UpstreamLimited(HttpContext context)
+    private static IResult? UpstreamLimited(HttpContext context, string returnUrl)
     {
         var options = context.RequestServices.GetService<IOptions<Abstractions.RateLimiting.RateLimitOptions>>()?.Value;
         if (options is not { Enabled: true } || context.RequestServices.GetService<Abstractions.RateLimiting.RequestRateLimiter>() is not { } limiter)
@@ -153,15 +153,15 @@ internal static partial class FederationEndpoints
             return null;
         }
 
-        var address = Abstractions.RateLimiting.ClientAddressPartition.Key(context.Connection.RemoteIpAddress);
-        if (limiter.TryAcquire(options.UpstreamSignInsPerAddress, Abstractions.RateLimiting.RateLimitPartitions.For("upstream-signin-address", address), out var wait)
-            && limiter.TryAcquire(options.UpstreamSignIns, Abstractions.RateLimiting.RateLimitPartitions.For("upstream-signin", "all"), out wait))
+        var address = Abstractions.RateLimiting.ClientAddressPartition.Key(context.Connection.RemoteIpAddress, ipv6Prefix: 48);
+        if (limiter.TryAcquire(options.UpstreamSignInsPerAddress, Abstractions.RateLimiting.RateLimitPartitions.For("upstream-signin-address", address), out var wait))
         {
             return null;
         }
 
+        // A person, not a program, is at the other end: back to the login page, which says to try again shortly.
         context.Response.Headers.RetryAfter = Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture);
-        return TypedResults.Problem(statusCode: StatusCodes.Status429TooManyRequests, title: "Too many sign-ins are being started. Try again later.");
+        return BackToLogin(returnUrl, "busy");
     }
 
     private static async Task<bool> IsEntraAsync(HttpContext context, string provider)

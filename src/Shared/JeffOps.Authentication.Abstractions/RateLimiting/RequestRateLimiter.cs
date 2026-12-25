@@ -1,4 +1,7 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace JeffOps.Authentication.Abstractions.RateLimiting;
 
@@ -65,19 +68,23 @@ public sealed class RateLimitOptions
     public RateLimit ProtocolPerClientAddress { get; set; } = new(300, TimeSpan.FromMinutes(1));
 
     /// <summary>
-    /// Pushed authorization requests and device authorization requests of one public client, from all addresses together:
-    /// each stores a row until it is swept (docs/DESIGN.md D34 has the arithmetic). Default: 60 a minute.
+    /// Pushed authorization requests and device authorization requests of one public client from one address, counted before
+    /// <see cref="StoringPerPublicClient"/> so one caller can't use that up for everyone. Default: 10 a minute.
+    /// </summary>
+    public RateLimit StoringPerClientAddress { get; set; } = new(10, TimeSpan.FromMinutes(1));
+
+    /// <summary>
+    /// Valid pushed authorization requests and device authorization requests of one public client, from all addresses
+    /// together: each stores a row until it is swept (docs/DESIGN.md §7.3.2 has the arithmetic). Default: 60 a minute.
     /// </summary>
     public RateLimit StoringPerPublicClient { get; set; } = new(60, TimeSpan.FromMinutes(1));
 
     /// <summary>
-    /// Sign-ins started at an upstream provider (<c>signin/{provider}</c>), from all addresses together: each stores the
-    /// sign-in's state until it is swept. Default: 300 a minute.
+    /// Sign-ins started at an upstream provider (<c>signin/{provider}</c>) from one address, an IPv6 caller counted by its /48.
+    /// Nothing is stored for them (the state travels with the browser), so there is no limit across addresses that a few
+    /// callers could use up for everyone. Default: 10 a minute.
     /// </summary>
-    public RateLimit UpstreamSignIns { get; set; } = new(300, TimeSpan.FromMinutes(1));
-
-    /// <summary>Sign-ins started at an upstream provider from one address, so one caller can't use up <see cref="UpstreamSignIns"/>. Default: 30 a minute.</summary>
-    public RateLimit UpstreamSignInsPerAddress { get; set; } = new(30, TimeSpan.FromMinutes(1));
+    public RateLimit UpstreamSignInsPerAddress { get; set; } = new(10, TimeSpan.FromMinutes(1));
 
     /// <summary>SCIM requests with one bearer token. Default: 1,200 a minute.</summary>
     public RateLimit ScimPerToken { get; set; } = new(1_200, TimeSpan.FromMinutes(1));
@@ -86,7 +93,8 @@ public sealed class RateLimitOptions
 /// <summary>
 /// Counts requests per partition in fixed windows and says whether one more is allowed. In memory, per instance; bounded:
 /// past <see cref="MaxPartitions"/> live partitions, new ones aren't counted (the per-address limits, of which there are
-/// as many as clients, still apply). Windows that ended are dropped once a minute.
+/// as many as clients, still apply), except for limits on what requests store, which then refuse. Partitions are held by a
+/// 128-bit hash of their name, so memory is bounded by their count alone. Windows that ended are dropped once a minute.
 /// </summary>
 public sealed class RequestRateLimiter(TimeProvider time)
 {
@@ -94,24 +102,33 @@ public sealed class RequestRateLimiter(TimeProvider time)
     public const int MaxPartitions = 200_000;
 
     /// <summary>
-    /// The longest value a limit should count by (an email address, a client id): anything longer is the caller's choosing,
-    /// and is counted under one shared partition instead (<see cref="RateLimitPartitions.Bounded"/>).
+    /// The longest value a limit counts by as it is (an email address can be 320 characters): a longer one is counted by
+    /// its SHA-256 instead (<see cref="RateLimitPartitions.Bounded"/>).
     /// </summary>
-    public const int MaxValueLength = 256;
+    public const int MaxValueLength = 320;
 
     private static readonly long SweepInterval = TimeSpan.TicksPerMinute;
 
     /// <summary>How many partitions are counted now.</summary>
     public int PartitionCount => _counters.Count;
 
-    private readonly ConcurrentDictionary<string, Counter> _counters = new(StringComparer.Ordinal);
+    // Partitions are kept by a 128-bit hash of their name, so each costs the same whatever the name's length.
+    private readonly ConcurrentDictionary<UInt128, Counter> _counters = new();
     private long _nextSweep;
 
     /// <summary>
     /// Counts one request in <paramref name="partition"/> under <paramref name="limit"/>. False when the window's limit is
     /// reached; <paramref name="retryAfter"/> is then the time until the window ends.
     /// </summary>
-    public bool TryAcquire(RateLimit limit, string partition, out TimeSpan retryAfter)
+    public bool TryAcquire(RateLimit limit, string partition, out TimeSpan retryAfter) =>
+        TryAcquire(limit, partition, out retryAfter, refuseWhenFull: false);
+
+    /// <summary>
+    /// <see cref="TryAcquire(RateLimit, string, out TimeSpan)"/>, and with <paramref name="refuseWhenFull"/> a new partition
+    /// is refused rather than let through uncounted while <see cref="MaxPartitions"/> are counted: for limits on what
+    /// requests make the server store.
+    /// </summary>
+    public bool TryAcquire(RateLimit limit, string partition, out TimeSpan retryAfter, bool refuseWhenFull)
     {
         ArgumentNullException.ThrowIfNull(limit);
         ArgumentNullException.ThrowIfNull(partition);
@@ -124,14 +141,16 @@ public sealed class RequestRateLimiter(TimeProvider time)
         var now = time.GetUtcNow().UtcTicks;
         Sweep(now);
 
-        if (!_counters.TryGetValue(partition, out var counter))
+        var key = KeyOf(partition);
+        if (!_counters.TryGetValue(key, out var counter))
         {
             if (_counters.Count >= MaxPartitions)
             {
-                return true;
+                retryAfter = limit.Window;
+                return !refuseWhenFull;
             }
 
-            counter = _counters.GetOrAdd(partition, static _ => new Counter());
+            counter = _counters.GetOrAdd(key, static _ => new Counter());
         }
 
         lock (counter)
@@ -152,6 +171,13 @@ public sealed class RequestRateLimiter(TimeProvider time)
             counter.Count++;
             return true;
         }
+    }
+
+    private static UInt128 KeyOf(string partition)
+    {
+        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+        SHA256.HashData(Encoding.UTF8.GetBytes(partition), hash);
+        return BinaryPrimitives.ReadUInt128LittleEndian(hash);
     }
 
     private void Sweep(long now)
@@ -185,13 +211,15 @@ public static class RateLimitPartitions
     public static string For(string kind, string? value) => kind + "\n" + (value ?? string.Empty);
 
     /// <summary>
-    /// The partition of a value a request supplies (an email address, say): itself up to
-    /// <see cref="RequestRateLimiter.MaxValueLength"/> characters, otherwise one shared "overlong" partition per
-    /// <paramref name="address"/>, so no request makes the limiter keep a key of its choosing.
+    /// The partition of a value a request supplies (an email address, normalized by the caller): itself up to
+    /// <see cref="RequestRateLimiter.MaxValueLength"/> characters, otherwise the SHA-256 (hex) of the whole value, so each
+    /// value still counts on its own and no request makes the limiter hold a name of its choosing.
     /// </summary>
-    public static string Bounded(string kind, string value, string address)
+    public static string Bounded(string kind, string value)
     {
         ArgumentNullException.ThrowIfNull(value);
-        return value.Length <= RequestRateLimiter.MaxValueLength ? For(kind, value) : For(kind, "\0overlong\n" + address);
+        return value.Length <= RequestRateLimiter.MaxValueLength
+            ? For(kind, value)
+            : For(kind, "\0sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value))));
     }
 }

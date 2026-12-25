@@ -100,7 +100,7 @@ public static class OidcFederationExtensions
     /// <summary>
     /// The OpenIddict client shared by every provider plug-in, set up once: authorization code flow, redirect passthrough to
     /// <c>signin/callback/{provider}</c>, outgoing HTTP, and state tokens protected with Data Protection so a callback can
-    /// land on any replica that shares the key ring.
+    /// land on any replica that shares the key ring. State tokens aren't stored (<c>DisableTokenStorage</c>).
     /// </summary>
     public static OpenIddictClientBuilder AddOpenIddictClient(this AuthenticationBuilder builder)
     {
@@ -117,6 +117,12 @@ public static class OidcFederationExtensions
 
         // Refresh tokens only for providers whose sessions are checked again (SessionCheckInterval).
         client.AllowAuthorizationCodeFlow().AllowRefreshTokenFlow();
+
+        // No server-side token store, as in the BFF: an upstream sign-in's state travels in the state parameter, protected with
+        // Data Protection, and nothing is stored for it, so starting sign-ins can't fill the database (review AUTHN-R2, D32).
+        // Replay doesn't rest on a stored state: the state is bound to the browser by OpenIddict's request forgery protection
+        // cookie, the ID token's nonce must match the one in the state, the state expires, and the provider redeems a code once.
+        client.DisableTokenStorage();
 
         // State tokens are protected with Data Protection; these keys only satisfy the client's configuration checks.
         client.AddEphemeralEncryptionKey().AddEphemeralSigningKey();

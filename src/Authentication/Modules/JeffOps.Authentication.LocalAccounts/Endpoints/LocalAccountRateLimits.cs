@@ -48,7 +48,7 @@ internal static class LocalAccountRateLimits
             return status == LocalAccountForms.Aborted ? Results.Empty : Results.StatusCode(status);
         }
 
-        if (!options.Enabled || email is null || limiter.TryAcquire(perEmail, RateLimitPartitions.Bounded(emailKind, email, address), out wait))
+        if (!options.Enabled || email is null || limiter.TryAcquire(perEmail, RateLimitPartitions.Bounded(emailKind, email), out wait))
         {
             return null;
         }

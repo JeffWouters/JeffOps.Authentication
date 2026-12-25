@@ -65,34 +65,51 @@ internal static class ProtocolRateLimits
                     return;
                 }
 
-                if (!options.Enabled || ClientIdOf(http, form) is not { } clientId)
+                // Where OpenIddict authenticates clients, a Basic header that can't be read (too long, not Base64, no client id)
+                // is refused rather than counted as nobody's: nothing goes uncounted (D34).
+                var (clientId, unreadableBasic) = ClientIdOf(http, form);
+                if (unreadableBasic && AuthenticatesClients(context.EndpointType))
+                {
+                    response.StatusCode = StatusCodes.Status400BadRequest;
+                    response.Headers.CacheControl = "no-store";
+                    await response.WriteAsJsonAsync(
+                        new Dictionary<string, string> { ["error"] = "invalid_request", ["error_description"] = "The Authorization header can't be read." },
+                        http.HttpContext.RequestAborted).ConfigureAwait(false);
+                    context.HandleRequest();
+                    return;
+                }
+
+                if (!options.Enabled)
                 {
                     return;
                 }
 
-                // Only a configured client gets partitions of its own: any other name (unknown, or longer than any client id)
-                // counts as "unknown", so a request can't make the limiter keep a key of its choosing, megabytes long.
-                var client = clientId.Length <= MaxClientIdLength
+                // Only a configured client gets partitions of its own: any other name (none, unknown, unreadable, or longer
+                // than any client id) counts as the one unknown client, so a request can neither skip counting nor make the
+                // limiter keep a key of its choosing.
+                var client = clientId is { Length: > 0 and <= MaxClientIdLength }
                     ? Application.Federation.ClientProviders.Find(services.GetRequiredService<IOptions<Application.TokenServerOptions>>().Value, clientId)
                     : null;
-                var partition = client is null ? UnknownClient : clientId;
+                var partition = client is null ? UnknownClient : clientId!;
+                var address = ClientAddressPartition.Key(http.HttpContext.Connection.RemoteIpAddress);
 
-                // Every request naming a client counts per client and address, whatever credentials it carries, so callers
-                // elsewhere can't lock everyone out of a client such as a browser app, and nothing goes uncounted (D34).
-                if (!limiter.TryAcquire(options.ProtocolPerClientAddress, RateLimitPartitions.For("protocol-client-address", partition + "\n" + ClientAddressPartition.Key(http.HttpContext.Connection.RemoteIpAddress)), out wait))
+                // Every request counts per client and address, whatever credentials it carries, so callers elsewhere can't
+                // lock everyone out of a client such as a browser app (D34). A confidential client is held to it too, from
+                // each of its addresses: a busy BFF behind one address needs ProtocolPerClientAddress raised.
+                if (!limiter.TryAcquire(options.ProtocolPerClientAddress, RateLimitPartitions.For("protocol-client-address", partition + "\n" + address), out wait))
                 {
                     await TooManyAsync(response, wait, "protocol-client-address", options.ProtocolPerClientAddress).ConfigureAwait(false);
                     context.HandleRequest();
                     return;
                 }
 
-                // What a public client's pushed requests and device codes store, from all addresses together: anyone can
-                // send them, and each is a row until it is swept (D32, D34).
-                if (client is { Kind: Application.ClientKind.Public }
-                    && context.EndpointType is OpenIddictServerEndpointType.PushedAuthorization or OpenIddictServerEndpointType.DeviceAuthorization
-                    && !limiter.TryAcquire(options.StoringPerPublicClient, RateLimitPartitions.For("protocol-storing-client", clientId), out wait))
+                // What a public client's pushed requests and device codes store, from one address: so one caller can't use up
+                // the client's budget from all addresses (counted once the request is valid, CountStored). Counted even when
+                // the limiter is full (D34).
+                if (client is { Kind: Application.ClientKind.Public } && Stores(context.EndpointType)
+                    && !limiter.TryAcquire(options.StoringPerClientAddress, RateLimitPartitions.For("protocol-storing-client-address", partition + "\n" + address), out wait, refuseWhenFull: true))
                 {
-                    await TooManyAsync(response, wait, "protocol-storing-client", options.StoringPerPublicClient).ConfigureAwait(false);
+                    await TooManyAsync(response, wait, "protocol-storing-client-address", options.StoringPerClientAddress).ConfigureAwait(false);
                     context.HandleRequest();
                     return;
                 }
@@ -101,7 +118,7 @@ internal static class ProtocolRateLimits
                 // bucket, once they are verified (below): naming it, or sending a header, doesn't use up its permits.
                 if (client is { Kind: Application.ClientKind.Confidential } && AuthenticatesClients(context.EndpointType) && PresentsCredentials(http, form))
                 {
-                    context.Transaction.Properties[PendingClientProperty] = clientId;
+                    context.Transaction.Properties[PendingClientProperty] = partition;
                 }
             })
             // Once the endpoint is known, before anything reads the request.
@@ -141,6 +158,47 @@ internal static class ProtocolRateLimits
             // After the client's secret or assertion is verified.
             .SetOrder(OpenIddictServerHandlers.ValidateClientSecret.Descriptor.Order + 500)
             .SetType(OpenIddictServerHandlerType.Custom));
+
+    /// <summary>
+    /// A public client's budget for what its requests store, from all addresses together (<see cref="RateLimitOptions.StoringPerPublicClient"/>):
+    /// counted last in validation, just before OpenIddict stores the pushed request or device code, so a request it refuses
+    /// uses up nothing. Counted even when the limiter is full.
+    /// </summary>
+    public static void RegisterStoringBudgets(OpenIddictServerBuilder server)
+    {
+        server.AddEventHandler<OpenIddictServerEvents.ValidatePushedAuthorizationRequestContext>(handler => handler
+            .UseInlineHandler(context => CountStoredAsync(context, context.ClientId))
+            .SetOrder(int.MaxValue - 100_000)
+            .SetType(OpenIddictServerHandlerType.Custom));
+        server.AddEventHandler<OpenIddictServerEvents.ValidateDeviceAuthorizationRequestContext>(handler => handler
+            .UseInlineHandler(context => CountStoredAsync(context, context.ClientId))
+            .SetOrder(int.MaxValue - 100_000)
+            .SetType(OpenIddictServerHandlerType.Custom));
+    }
+
+    private static async ValueTask CountStoredAsync(OpenIddictServerEvents.BaseValidatingContext context, string? clientId)
+    {
+        if (context.IsRejected || clientId is null || context.Transaction.GetHttpRequest() is not { } http)
+        {
+            return;
+        }
+
+        var services = http.HttpContext.RequestServices;
+        var options = services.GetRequiredService<IOptions<RateLimitOptions>>().Value;
+        if (!options.Enabled
+            || Application.Federation.ClientProviders.Find(services.GetRequiredService<IOptions<Application.TokenServerOptions>>().Value, clientId) is not { Kind: Application.ClientKind.Public }
+            || services.GetRequiredService<RequestRateLimiter>().TryAcquire(options.StoringPerPublicClient, RateLimitPartitions.For("protocol-storing-client", clientId), out var wait, refuseWhenFull: true))
+        {
+            return;
+        }
+
+        await TooManyAsync(http.HttpContext.Response, wait, "protocol-storing-client", options.StoringPerPublicClient).ConfigureAwait(false);
+        context.HandleRequest();
+    }
+
+    /// <summary>The endpoints whose requests store a row for anyone who names a public client: PAR and device authorization.</summary>
+    private static bool Stores(OpenIddictServerEndpointType endpoint) =>
+        endpoint is OpenIddictServerEndpointType.PushedAuthorization or OpenIddictServerEndpointType.DeviceAuthorization;
 
     private const int Aborted = 0;
 
@@ -209,28 +267,33 @@ internal static class ProtocolRateLimits
         }
     }
 
-    /// <summary>The client the request names: HTTP Basic credentials, or <c>client_id</c> in the form or query.</summary>
-    private static string? ClientIdOf(HttpRequest http, IFormCollection? form)
+    /// <summary>
+    /// The client the request names: HTTP Basic credentials, or <c>client_id</c> in the form or query. <c>UnreadableBasic</c>
+    /// when a Basic header is sent that can't be read: over 1 KB, not Base64, or without a client id.
+    /// </summary>
+    private static (string? ClientId, bool UnreadableBasic) ClientIdOf(HttpRequest http, IFormCollection? form)
     {
         if (AuthenticationHeaderValue.TryParse(http.Headers.Authorization, out var header)
-            && string.Equals(header.Scheme, "Basic", StringComparison.OrdinalIgnoreCase) && header.Parameter is { Length: > 0 and < 1024 } basic)
+            && string.Equals(header.Scheme, "Basic", StringComparison.OrdinalIgnoreCase))
         {
+            if (header.Parameter is not { Length: > 0 and < 1024 } basic)
+            {
+                return (null, true);
+            }
+
             try
             {
                 var credentials = Encoding.UTF8.GetString(Convert.FromBase64String(basic));
                 var separator = credentials.IndexOf(':', StringComparison.Ordinal);
-                if (separator > 0)
-                {
-                    return Uri.UnescapeDataString(credentials[..separator]);
-                }
+                return separator > 0 ? (Uri.UnescapeDataString(credentials[..separator]), false) : (null, true);
             }
             catch (FormatException)
             {
-                return null;
+                return (null, true);
             }
         }
 
         var clientId = form is not null ? form["client_id"].ToString() : http.Query["client_id"].ToString();
-        return string.IsNullOrEmpty(clientId) ? null : clientId;
+        return (string.IsNullOrEmpty(clientId) ? null : clientId, false);
     }
 }
