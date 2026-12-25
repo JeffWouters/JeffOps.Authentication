@@ -269,6 +269,14 @@ internal sealed partial class BackchannelLogoutSender(
                 LogDropped(logger, client.ClientId);
                 return;
             }
+            catch (OperationCanceledException exception)
+            {
+                // The caller went away while every slot was busy: the session still ends, so the logout is tried again
+                // later, as when the caller goes away during the attempt itself (never dropped).
+                LogFailed(logger, exception, client.ClientId);
+                ScheduleRetry(client, subject, sessionId, attempt: 0);
+                return;
+            }
         }
 
         Outcome outcome;

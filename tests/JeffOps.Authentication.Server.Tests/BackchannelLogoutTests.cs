@@ -248,6 +248,32 @@ public sealed class BackchannelLogoutTests
         await WaitForAsync(() => gate.Told.Count == clients.Count);
     }
 
+    [Fact]
+    public async Task A_caller_that_goes_away_while_every_slot_is_busy_still_gets_its_logout_delivered_by_a_retry()
+    {
+        var gate = new GatedClients();
+        var logs = new RecordingLogs();
+        await using var host = await StartAsync(gate, logs);
+        var sender = host.Services.GetRequiredService<BackchannelLogoutSender>();
+        var busy = Enumerable.Range(0, BackchannelLogoutSender.MaxConcurrentFirstAttempts).Select(i => Client($"c{i}")).ToList();
+        sender.Enqueue(busy, "subject", "sid-1");
+        await WaitForAsync(() => gate.Attempts == BackchannelLogoutSender.MaxConcurrentFirstAttempts);
+
+        // A synchronous send (disable, delete, revoke) waits for a slot; its request is cancelled meanwhile.
+        using var caller = new CancellationTokenSource();
+        var send = sender.SendAsync([Client("late")], "subject", sessionId: null, caller.Token);
+        await Task.Delay(100, TestContext.Current.CancellationToken);
+        send.IsCompleted.ShouldBeFalse("it waits for a free slot");
+        await caller.CancelAsync();
+        await Should.NotThrowAsync(() => send.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        gate.Attempts.ShouldBe(BackchannelLogoutSender.MaxConcurrentFirstAttempts, "not sent yet: a retry is scheduled");
+
+        gate.Open();
+        await WaitForAsync(() => gate.Told.Count == busy.Count);
+        await AdvanceUntilAsync(host, BackchannelLogoutSender.Retries[0], () => gate.Told.Contains("late.test"));
+        gate.Told.ShouldContain("late.test");
+    }
+
     private static ClientDefinition Client(string id) => new() { ClientId = id, BackchannelLogoutUri = new Uri($"https://{id}.test/logout") };
 
     private static Task<TokenServerHost> StartAsync(GatedClients clients, RecordingLogs logs) =>
