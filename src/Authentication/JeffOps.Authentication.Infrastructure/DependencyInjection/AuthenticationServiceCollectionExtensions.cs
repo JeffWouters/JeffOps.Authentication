@@ -143,6 +143,10 @@ public static class AuthenticationServiceCollectionExtensions
                     .AllowClientCredentialsFlow()
                     .AllowDeviceAuthorizationFlow();
 
+                // A device code is a phishing lure for as long as it lives: five minutes instead of OpenIddict's ten.
+                server.SetDeviceCodeLifetime(TimeSpan.FromMinutes(5))
+                    .SetUserCodeLifetime(TimeSpan.FromMinutes(5));
+
                 // PKCE with S256 only: plain (or a challenge without a method, which means plain) is refused (§16).
                 server.Configure(options =>
                 {

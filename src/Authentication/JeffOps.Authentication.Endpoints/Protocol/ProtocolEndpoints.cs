@@ -323,9 +323,17 @@ internal static class ProtocolEndpoints
             }
 
             var clientId = code.GetClaim(Claims.ClientId)!;
+
+            // Signed in through a provider this client doesn't take: never show its consent, say how to go on instead.
+            var current = await context.AuthenticateAsync(options.Value.SignInScheme).ConfigureAwait(false);
+            if (current.Succeeded && !ClientProviders.Allows(ClientProviders.Find(options.Value, clientId), SignInPrincipal.ProviderOf(current.Principal)))
+            {
+                return Results.Redirect($"{Page}?error={ClientProvidersError}");
+            }
+
             var application = await applications.FindByClientIdAsync(clientId, context.RequestAborted).ConfigureAwait(false);
             var client = application is null ? null : await applications.GetDisplayNameAsync(application, context.RequestAborted).ConfigureAwait(false);
-            var ticket = new DeviceConsentTicket(userCode ?? string.Empty, clientId, client ?? clientId).Serialize();
+            var ticket = new DeviceConsentTicket(userCode ?? string.Empty, clientId, client ?? clientId, code.GetCreationDate()).Serialize();
             var consent = Consent(context).Protect(ticket, DeviceConsentTicket.Lifetime);
             return Results.Redirect($"{Page}?user_code={Uri.EscapeDataString(userCode ?? string.Empty)}&consent={Uri.EscapeDataString(consent)}");
         }
@@ -362,6 +370,17 @@ internal static class ProtocolEndpoints
         if (!ClientProviders.Allows(ClientProviders.Find(options.Value, code.GetClaim(Claims.ClientId)), SignInPrincipal.ProviderOf(signedIn.Principal)))
         {
             return Results.Redirect($"{Page}?error={ClientProvidersError}");
+        }
+
+        // A device code is the classic phishing lure: a sign-in from before the code was asked for doesn't approve it. The user
+        // signs in again (providers are asked to authenticate again, as for max_age=0) and comes back to this code's confirmation.
+        if (code.GetCreationDate() is { } requested
+            && (SignInPrincipal.SignedInAt(signedIn.Principal, names) is not { } signedInAt || signedInAt < requested - FreshSignIn.ClockSkew))
+        {
+            var after = requested.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return Results.Challenge(
+                new AuthenticationProperties { RedirectUri = $"/connect/verify?user_code={Uri.EscapeDataString(userCode ?? string.Empty)}&{FreshSignIn.Parameter}={after}" },
+                [signInScheme]);
         }
 
         var strength = new AuthenticationStrength(signedIn.Principal!.FindAll(names.AuthenticationMethods).Select(claim => claim.Value));

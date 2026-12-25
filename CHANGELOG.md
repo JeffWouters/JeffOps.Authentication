@@ -20,6 +20,9 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
   `signin/{provider}`, `account/login/discover` and
   `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256: 400, or at `connect/authorize`
   an `invalid_request` error for the client.
+- **Device codes** (AUTHN-7): approving one needs a sign-in made after the device asked for it, otherwise the user signs
+  in again (providers are asked to authenticate again); the confirmation shows when the device asked; a client limited
+  to some providers never shows its confirmation to another sign-in; device and user codes live 5 minutes (was 10).
 - **PAR is opt-in per client** (`ClientDefinition.AllowPushedAuthorization`; `RequirePushedAuthorization` implies it).
   **Breaking:** a code-flow client no longer gets the PAR permission by default, and while no client may push,
   `connect/par` isn't served or advertised.
