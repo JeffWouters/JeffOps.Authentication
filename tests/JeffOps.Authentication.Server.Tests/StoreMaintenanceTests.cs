@@ -19,7 +19,7 @@ public sealed class StoreMaintenanceTests
         var interval = StoreMaintenance.SweepInterval;
         var ct = TestContext.Current.CancellationToken;
 
-        async Task<int> ClaimsAsync() => (await Task.WhenAll(instances.Select(instance => Task.Run(() => instance.TryClaimAsync("test-pass", interval, ct), ct)))).Count(claimed => claimed);
+        async Task<int> ClaimsAsync() => (await Task.WhenAll(instances.Select(instance => Task.Run(() => instance.RunLeasedAsync("test-pass", interval, _ => Task.FromResult(true), ct), ct)))).Count(ran => ran);
 
         (await ClaimsAsync()).ShouldBe(1, "the first pass ever: one instance inserts the lease");
         server.Time.Advance(interval / 2);
@@ -49,6 +49,49 @@ public sealed class StoreMaintenanceTests
         await using var scope = server.Services.CreateAsyncScope();
         (await scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>().MaintenanceLeases.Select(lease => lease.Name).ToListAsync(ct))
             .ShouldBe([StoreMaintenance.SweepLease, StoreMaintenance.PruneLease], ignoreOrder: true);
+    }
+
+    [Fact]
+    public async Task A_failed_pass_hands_its_lease_back_so_the_next_wake_up_runs_it_again()
+    {
+        await using var server = await TokenServerHost.StartAsync();
+        var ct = TestContext.Current.CancellationToken;
+        var first = ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services);
+        var second = ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services);
+        var interval = TimeSpan.FromHours(1);
+
+        (await first.RunLeasedAsync("test-pass", interval, _ => Task.FromResult(false), ct)).ShouldBeTrue();
+
+        (await second.RunLeasedAsync("test-pass", interval, _ => Task.FromResult(true), ct)).ShouldBeTrue("the failed pass released the lease");
+        (await first.RunLeasedAsync("test-pass", interval, _ => Task.FromResult(true), ct)).ShouldBeFalse("this one succeeded: not due again yet");
+    }
+
+    [Fact]
+    public async Task A_running_pass_holds_its_lease_until_its_deadline_and_is_stopped_there()
+    {
+        await using var server = await TokenServerHost.StartAsync();
+        var ct = TestContext.Current.CancellationToken;
+        var first = ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services);
+        var second = ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services);
+        var interval = TimeSpan.FromHours(1);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // A pass that runs until it is cancelled.
+        var running = first.RunLeasedAsync("test-pass", interval, async token =>
+        {
+            entered.SetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return true;
+        }, ct);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        server.Time.Advance(interval * 0.95);
+        (await second.RunLeasedAsync("test-pass", interval, _ => Task.FromResult(true), ct)).ShouldBeFalse("still held: the passes never overlap");
+        running.IsCompleted.ShouldBeFalse();
+
+        server.Time.Advance(interval * 0.1);
+        (await running.WaitAsync(TimeSpan.FromSeconds(5), ct)).ShouldBeTrue("stopped at its deadline");
+        (await second.RunLeasedAsync("test-pass", interval, _ => Task.FromResult(true), ct)).ShouldBeTrue("the stopped pass released the lease");
     }
 
     private static async Task AddExpiredReplayEntryAsync(TokenServerHost server)

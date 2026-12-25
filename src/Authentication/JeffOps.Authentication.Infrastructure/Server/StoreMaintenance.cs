@@ -21,7 +21,8 @@ namespace JeffOps.Authentication.Infrastructure.Server;
 /// used (expired, redeemed, revoked, or of an ended authorization) once they are older than
 /// <see cref="TokenServerOptions.PruneAfter"/>. Valid tokens are never removed. Every instance wakes for it, at a random
 /// moment and with a random wait added each time, but each pass runs on one instance only: the first to claim its lease
-/// (<see cref="MaintenanceLease"/>) for the interval; the others skip it (PERF-AUTHN-5, PERF-AUTHN-11).
+/// (<see cref="MaintenanceLease"/>) for the interval; the others skip it (PERF-AUTHN-5, PERF-AUTHN-11). A pass holds its lease
+/// until a deadline and stops there; a failed pass hands it back, so the next wake-up retries (review L5).
 /// </summary>
 internal sealed partial class StoreMaintenance(
     IServiceScopeFactory scopes,
@@ -69,24 +70,61 @@ internal sealed partial class StoreMaintenance(
     /// <summary>One wake-up: the sweep, and the prune when it is due, each only if this instance claims its lease.</summary>
     internal async Task RunOnceAsync(CancellationToken cancellationToken)
     {
-        if (await TryClaimAsync(SweepLease, SweepInterval, cancellationToken).ConfigureAwait(false))
-        {
-            await SweepAsync(cancellationToken).ConfigureAwait(false);
-        }
+        await RunLeasedAsync(SweepLease, SweepInterval, SweepAsync, cancellationToken).ConfigureAwait(false);
 
         var interval = options.Value.PruneInterval;
-        if (interval > TimeSpan.Zero && await TryClaimAsync(PruneLease, interval, cancellationToken).ConfigureAwait(false))
+        if (interval > TimeSpan.Zero)
         {
-            await PruneAsync(cancellationToken).ConfigureAwait(false);
+            await RunLeasedAsync(PruneLease, interval, PruneAsync, cancellationToken).ConfigureAwait(false);
         }
     }
 
     /// <summary>
-    /// Claims the lease <paramref name="name"/> when nobody ran it within (nine tenths of) <paramref name="interval"/>: one
-    /// conditional update, so of instances asking together exactly one gets it. A failure to ask counts as not claimed; the
-    /// next wake-up asks again.
+    /// Runs <paramref name="pass"/> if this instance claims lease <paramref name="name"/> (review L5). The claim holds the lease
+    /// until a deadline one <paramref name="interval"/> ahead, and the pass is cancelled at that deadline, so a long pass never
+    /// overlaps the next one on another instance. A pass that succeeded sets the lease to its start: the next is due nine tenths
+    /// of an interval later. One that failed, ran out of time or was stopped releases it: the next wake-up on any instance runs
+    /// it again. Returns whether this instance ran it.
     /// </summary>
-    internal async Task<bool> TryClaimAsync(string name, TimeSpan interval, CancellationToken cancellationToken)
+    internal async Task<bool> RunLeasedAsync(string name, TimeSpan interval, Func<CancellationToken, Task<bool>> pass, CancellationToken cancellationToken)
+    {
+        var started = time.GetUtcNow().ToUnixTimeMilliseconds();
+        var heldUntil = started + (long)interval.TotalMilliseconds;
+        if (!await TryClaimAsync(name, interval, heldUntil, cancellationToken).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        var succeeded = false;
+        try
+        {
+            using var deadline = new CancellationTokenSource(interval, time);
+            using var both = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+            try
+            {
+                succeeded = await pass(both.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                LogOutOfTime(logger, name, interval);
+            }
+        }
+        finally
+        {
+            // Not with the caller's token: a stopping instance still hands the lease back.
+            var value = succeeded ? started : started - (long)interval.TotalMilliseconds;
+            await SetLeaseAsync(name, heldUntil, value).ConfigureAwait(false);
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Claims the lease <paramref name="name"/>, holding it until <paramref name="heldUntil"/>, when nobody ran it within (nine
+    /// tenths of) <paramref name="interval"/> and nobody holds it: one conditional update, so of instances asking together
+    /// exactly one gets it. A failure to ask counts as not claimed; the next wake-up asks again.
+    /// </summary>
+    internal async Task<bool> TryClaimAsync(string name, TimeSpan interval, long heldUntil, CancellationToken cancellationToken)
     {
         var now = time.GetUtcNow().ToUnixTimeMilliseconds();
         var due = now - (long)(interval.TotalMilliseconds * 0.9);
@@ -95,7 +133,7 @@ internal sealed partial class StoreMaintenance(
             await using var scope = scopes.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
             if (await db.MaintenanceLeases.Where(lease => lease.Name == name && lease.RanAtUnixMs <= due)
-                .ExecuteUpdateAsync(setters => setters.SetProperty(lease => lease.RanAtUnixMs, now), cancellationToken).ConfigureAwait(false) == 1)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(lease => lease.RanAtUnixMs, heldUntil), cancellationToken).ConfigureAwait(false) == 1)
             {
                 return true;
             }
@@ -106,7 +144,7 @@ internal sealed partial class StoreMaintenance(
             }
 
             // The first pass ever: whoever inserts the row runs it.
-            db.MaintenanceLeases.Add(new MaintenanceLease(name, now));
+            db.MaintenanceLeases.Add(new MaintenanceLease(name, heldUntil));
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             return true;
         }
@@ -123,12 +161,30 @@ internal sealed partial class StoreMaintenance(
         }
     }
 
+    /// <summary>Moves the lease this instance holds (still <paramref name="heldUntil"/>, so nobody else's claim is undone).</summary>
+    private async Task SetLeaseAsync(string name, long heldUntil, long value)
+    {
+        try
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
+            await db.MaintenanceLeases.Where(lease => lease.Name == name && lease.RanAtUnixMs == heldUntil)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(lease => lease.RanAtUnixMs, value), CancellationToken.None).ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // The lease then runs out at its deadline instead.
+        catch (Exception exception)
+#pragma warning restore CA1031
+        {
+            LogClaimFailed(logger, exception, name);
+        }
+    }
+
     /// <summary>
     /// Deletes the short-lived entries nothing reads any more: expired replay entries (an expired one is taken over anyway)
     /// and external sessions (ignored once expired), ended sessions whose tokens can no longer be refreshed, and providers'
     /// refresh tokens of sessions that expired or ended.
     /// </summary>
-    internal async Task SweepAsync(CancellationToken cancellationToken)
+    internal async Task<bool> SweepAsync(CancellationToken cancellationToken)
     {
         var now = time.GetUtcNow();
         var nowMs = now.ToUnixTimeMilliseconds();
@@ -158,6 +214,8 @@ internal sealed partial class StoreMaintenance(
             {
                 LogSwept(logger, replay, external, ended, provider, shortLived);
             }
+
+            return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -168,6 +226,7 @@ internal sealed partial class StoreMaintenance(
 #pragma warning restore CA1031
         {
             LogSweepFailed(logger, exception);
+            return false;
         }
     }
 
@@ -187,7 +246,7 @@ internal sealed partial class StoreMaintenance(
     }
 
     /// <summary>One pass. A failed pass is logged and tried again at the next interval.</summary>
-    internal async Task PruneAsync(CancellationToken cancellationToken)
+    internal async Task<bool> PruneAsync(CancellationToken cancellationToken)
     {
         var settings = options.Value;
 
@@ -204,6 +263,8 @@ internal sealed partial class StoreMaintenance(
             {
                 LogPruned(logger, tokens, authorizations, threshold);
             }
+
+            return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -214,6 +275,7 @@ internal sealed partial class StoreMaintenance(
 #pragma warning restore CA1031
         {
             LogFailed(logger, exception);
+            return false;
         }
     }
 
@@ -228,6 +290,9 @@ internal sealed partial class StoreMaintenance(
 
     [LoggerMessage(EventId = 8804, Level = LogLevel.Error, Message = "Deleting expired replay entries and sessions failed; retrying at the next pass.")]
     private static partial void LogSweepFailed(ILogger logger, Exception exception);
+
+    [LoggerMessage(EventId = 8806, Level = LogLevel.Warning, Message = "Store maintenance pass {Lease} ran out of its {Interval} and was stopped; the next wake-up continues it.")]
+    private static partial void LogOutOfTime(ILogger logger, string lease, TimeSpan interval);
 
     [LoggerMessage(EventId = 8805, Level = LogLevel.Debug, Message = "Claiming the store maintenance lease {Lease} failed; asking again at the next pass.")]
     private static partial void LogClaimFailed(ILogger logger, Exception exception, string lease);
@@ -250,6 +315,6 @@ public sealed class MaintenanceLease
     /// <summary>The pass.</summary>
     public string Name { get; private set; } = string.Empty;
 
-    /// <summary>When it last ran (Unix milliseconds).</summary>
+    /// <summary>When it last ran (Unix milliseconds); while a pass runs, the deadline until which it holds the lease.</summary>
     public long RanAtUnixMs { get; private set; }
 }
