@@ -81,6 +81,7 @@ public sealed class AccountDeletionTests
         var rules = new Dictionary<string, string?>
         {
             ["JeffOps:TokenServer:InactiveAccounts:DeleteWithoutAccessAfter"] = "30.00:00:00",
+            ["JeffOps:TokenServer:InactiveAccounts:NoAccessRuleSince"] = DateTimeOffset.UtcNow.AddMinutes(-5).ToString("O", System.Globalization.CultureInfo.InvariantCulture),
             ["JeffOps:TokenServer:InactiveAccounts:WarnBefore"] = "14.00:00:00",
             ["JeffOps:TokenServer:InactiveAccounts:NoticeTexts:en"] = En,
             ["JeffOps:TokenServer:InactiveAccounts:NoticeTexts:nl"] = Nl,
@@ -328,11 +329,22 @@ public sealed class AccountDeletionTests
     [InlineData("JeffOps:TokenServer:InactiveAccounts:DeleteAfterMonths", "0")]
     [InlineData("JeffOps:TokenServer:InactiveAccounts:DeleteWithoutAccessAfter", "01:00:00")]
     [InlineData("JeffOps:TokenServer:InactiveAccounts:NoticeTexts:en", "Your account goes soon.")]
+    [InlineData("JeffOps:TokenServer:InactiveAccounts:DeleteWithoutAccessAfter", "30.00:00:00")]
     public async Task Unused_accounts_are_deleted_only_on_sound_settings(string setting, string value) =>
         (await Should.ThrowAsync<Microsoft.Extensions.Options.OptionsValidationException>(() => TokenServerHost.StartAsync(new()
         {
             [setting] = value,
         }))).Message.ShouldContain("InactiveAccounts");
+
+    [Theory]
+    [InlineData("2026-12-25T00:00:00+01:00")]
+    [InlineData("2099-01-01T00:00:00Z")]
+    public async Task The_no_access_rule_starts_at_a_utc_time_no_later_than_two_days_from_now(string since) =>
+        (await Should.ThrowAsync<Microsoft.Extensions.Options.OptionsValidationException>(() => TokenServerHost.StartAsync(new()
+        {
+            ["JeffOps:TokenServer:InactiveAccounts:DeleteWithoutAccessAfter"] = "30.00:00:00",
+            ["JeffOps:TokenServer:InactiveAccounts:NoAccessRuleSince"] = since,
+        }))).Message.ShouldContain("NoAccessRuleSince");
 
     [Fact]
     public async Task Months_and_a_time_span_are_not_set_together() =>
@@ -341,6 +353,147 @@ public sealed class AccountDeletionTests
             ["JeffOps:TokenServer:InactiveAccounts:DeleteAfter"] = "395.00:00:00",
             ["JeffOps:TokenServer:InactiveAccounts:DeleteAfterMonths"] = "13",
         }))).Message.ShouldContain("DeleteAfterMonths");
+
+    [Fact]
+    public async Task An_account_created_before_the_rule_started_counts_as_having_received_access()
+    {
+        var settings = Rules();
+        settings["JeffOps:TokenServer:InactiveAccounts:NoAccessRuleSince"] = DateTimeOffset.UtcNow.AddHours(1).ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+        await using var server = await StartSweepingAsync(settings, new());
+        await server.CreateAccountAsync("before@example.com");
+        server.Time.Advance(TimeSpan.FromHours(2));
+        await server.CreateAccountAsync("after@example.com");
+
+        server.Time.Advance(TimeSpan.FromDays(30));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 1));
+        (await server.FindAccountAsync("before@example.com"))!.AccessSeenAt.ShouldNotBeNull("an instance before the rule may not have recorded its access");
+        (await server.FindAccountAsync("after@example.com")).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task A_refresh_and_a_pat_exchange_record_access_a_sign_in_on_an_older_instance_didn_t()
+    {
+        await using var server = await StartSweepingAsync(Rules(), new());
+        var account = await server.CreateAccountAsync("older@example.com");
+        var tokens = await server.SignInAsync(account.Id);
+        var pat = await server.SendAsync(HttpMethod.Post, "account/pats", tokens.AccessToken, JsonContent.Create(new CreatePersonalAccessTokenRequest("ci", 7, ["reports.read"])));
+        var secret = (await pat.Content.ReadFromJsonAsync<CreatePersonalAccessTokenResponse>(TestContext.Current.CancellationToken))!.Secret;
+
+        await ForgetAccessAsync(server, account.Id);
+        (await server.RefreshAsync(tokens.RefreshToken!)).AccessToken.ShouldNotBeNull();
+        (await server.FindAccountAsync("older@example.com"))!.AccessSeenAt.ShouldNotBeNull("a refresh is access too");
+
+        await ForgetAccessAsync(server, account.Id);
+        (await server.ExchangePatAsync(secret)).AccessToken.ShouldNotBeNull();
+        (await server.FindAccountAsync("older@example.com"))!.AccessSeenAt.ShouldNotBeNull("a PAT exchange is access too");
+    }
+
+    [Fact]
+    public async Task A_sign_in_that_gets_there_before_the_deletion_keeps_the_account()
+    {
+        TokenServerHost? host = null;
+        await using var server = await StartSweepingAsync(Rules(), new(), builder =>
+            builder.Services.AddScoped<IAccountAccessEvidence>(_ => new Evidence(async accountId =>
+            {
+                // Between the sweep finding the account and claiming it, its user signs in to a client.
+                await host!.SignInAsync(accountId);
+                return false;
+            })));
+        host = server;
+        var account = await server.CreateAccountAsync("racing@example.com");
+
+        server.Time.Advance(TimeSpan.FromDays(30));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 0));
+        (await server.FindAccountAsync("racing@example.com"))!.Status.ShouldBe(Domain.Accounts.AccountStatus.Active);
+    }
+
+    [Fact]
+    public async Task A_sign_in_that_comes_while_the_account_is_being_deleted_is_refused_not_failed()
+    {
+        TokenServerHost? host = null;
+        Uri? answer = null;
+        await using var server = await StartSweepingAsync(Rules(), new(), builder =>
+            builder.Services.AddScoped<Application.Abstractions.IAccountDataEraser>(_ => new DuringErase(async accountId =>
+                answer = (await host!.AuthorizeAsync(accountId)).Location)));
+        host = server;
+        await server.CreateAccountAsync("racing@example.com");
+
+        server.Time.Advance(TimeSpan.FromDays(30));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 1));
+        answer.ShouldNotBeNull().Query.ShouldContain("error=access_denied", customMessage: "refused like any inactive account, not a server error");
+        (await server.FindAccountAsync("racing@example.com")).ShouldBeNull();
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 0));
+    }
+
+    [Fact]
+    public async Task Of_a_sign_in_and_a_deletion_claim_on_the_same_account_the_first_wins_and_the_other_changes_nothing()
+    {
+        await using var server = await StartSweepingAsync(Rules(), new());
+        var ct = TestContext.Current.CancellationToken;
+        var signedInFirst = await server.CreateAccountAsync("first@example.com");
+        var claimedFirst = await server.CreateAccountAsync("claimed@example.com");
+        var now = server.Time.GetUtcNow();
+
+        // The sign-in first: the claim finds the account has access.
+        await using (var signIn = server.Services.CreateAsyncScope())
+        await using (var sweep = server.Services.CreateAsyncScope())
+        {
+            var repository = signIn.ServiceProvider.GetRequiredService<IAccountRepository>();
+            var loaded = (await repository.FindAsync(signedInFirst.Id, ct))!;
+            loaded.RecordAccess(now);
+            (await repository.TrySaveUseAsync(loaded, ct)).ShouldBeTrue();
+            (await sweep.ServiceProvider.GetRequiredService<IAccountRepository>().TryClaimWithoutAccessAsync(signedInFirst.Id, Domain.Accounts.AccountStatus.Active, now, ct)).ShouldBeFalse();
+        }
+
+        // The claim first: the sign-in read the account before, and its write changes nothing and throws nothing.
+        await using (var signIn = server.Services.CreateAsyncScope())
+        await using (var sweep = server.Services.CreateAsyncScope())
+        {
+            var repository = signIn.ServiceProvider.GetRequiredService<IAccountRepository>();
+            var loaded = (await repository.FindAsync(claimedFirst.Id, ct))!;
+            (await sweep.ServiceProvider.GetRequiredService<IAccountRepository>().TryClaimWithoutAccessAsync(claimedFirst.Id, Domain.Accounts.AccountStatus.Active, now, ct)).ShouldBeTrue();
+            loaded.RecordAccess(now);
+            (await repository.TrySaveUseAsync(loaded, ct)).ShouldBeFalse();
+            await signIn.ServiceProvider.GetRequiredService<IUnitOfWork>().SaveChangesAsync(ct);
+        }
+
+        var claimed = (await server.FindAccountAsync("claimed@example.com"))!;
+        claimed.Status.ShouldBe(Domain.Accounts.AccountStatus.Deleting);
+        claimed.AccessSeenAt.ShouldBeNull();
+        (await server.FindAccountAsync("first@example.com"))!.AccessSeenAt.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task An_account_whose_deletion_fails_is_skipped_and_given_back_and_the_others_still_go()
+    {
+        var failing = new HashSet<Guid>();
+        await using var server = await StartSweepingAsync(Rules(), new(), builder =>
+            builder.Services.AddScoped<Application.Abstractions.IAccountDataEraser>(_ => new DuringErase(accountId =>
+                failing.Contains(accountId) ? throw new InvalidOperationException("The store failed.") : Task.CompletedTask)));
+        var broken = await server.CreateAccountAsync("broken@example.com");
+        failing.Add(broken.Id);
+        server.Time.Advance(TimeSpan.FromSeconds(1));
+        await server.CreateAccountAsync("fine@example.com");
+
+        server.Time.Advance(TimeSpan.FromDays(30));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 1, 1));
+        (await server.FindAccountAsync("fine@example.com")).ShouldBeNull();
+        (await server.FindAccountAsync("broken@example.com"))!.Status.ShouldBe(Domain.Accounts.AccountStatus.Active, "given back, not left claimed");
+
+        // Once the store works again, it goes at a later pass.
+        failing.Clear();
+        server.Time.Advance(DeleteInactiveAccountsHandler.DeletionClaim);
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 1));
+        (await server.FindAccountAsync("broken@example.com")).ShouldBeNull();
+    }
+
+    private static async Task ForgetAccessAsync(TokenServerHost server, Guid accountId)
+    {
+        await using var scope = server.Services.CreateAsyncScope();
+        await scope.ServiceProvider.GetRequiredService<Infrastructure.Persistence.AuthenticationDbContext>().Accounts
+            .Where(account => account.Id == accountId)
+            .ExecuteUpdateAsync(set => set.SetProperty(account => account.AccessSeenAt, (DateTimeOffset?)null), TestContext.Current.CancellationToken);
+    }
 
     private static async Task<InactiveAccountsResult> SweepAsync(TokenServerHost server)
     {
@@ -394,8 +547,22 @@ public sealed class AccountDeletionTests
         }
     }
 
-    private sealed class Evidence(HashSet<Guid> withAccess) : Application.Abstractions.IAccountAccessEvidence
+    private sealed class Evidence(Func<Guid, Task<bool>> hasAccess) : Application.Abstractions.IAccountAccessEvidence
     {
-        public Task<bool> HasAccessAsync(Guid accountId, CancellationToken cancellationToken) => Task.FromResult(withAccess.Contains(accountId));
+        public Evidence(HashSet<Guid> withAccess)
+            : this(accountId => Task.FromResult(withAccess.Contains(accountId)))
+        {
+        }
+
+        public Task<bool> HasAccessAsync(Guid accountId, CancellationToken cancellationToken) => hasAccess(accountId);
+    }
+
+    /// <summary>An eraser that does something while an account is being deleted (after it was claimed).</summary>
+    private sealed class DuringErase(Func<Guid, Task> during) : Application.Abstractions.IAccountDataEraser
+    {
+        public Task<Application.Abstractions.AccountDeletionBlocker?> BlockerAsync(Guid accountId, CancellationToken cancellationToken) =>
+            Task.FromResult<Application.Abstractions.AccountDeletionBlocker?>(null);
+
+        public Task EraseAsync(Guid accountId, CancellationToken cancellationToken) => during(accountId);
     }
 }

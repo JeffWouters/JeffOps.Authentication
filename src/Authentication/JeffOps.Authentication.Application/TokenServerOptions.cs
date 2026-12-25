@@ -372,6 +372,14 @@ public sealed class InactiveAccountOptions
     /// </summary>
     public TimeSpan? DeleteWithoutAccessAfter { get; set; }
 
+    /// <summary>
+    /// When <see cref="DeleteWithoutAccessAfter"/> starts (UTC, ending in <c>Z</c>; required with it, at most two days from
+    /// startup): only accounts created after it are deleted for never having received access. Set it after the moment every
+    /// instance records access (a day after the deploy that brought it): an account created earlier may have received access
+    /// from an instance that didn't record it. Older accounts count as having received access.
+    /// </summary>
+    public DateTimeOffset? NoAccessRuleSince { get; set; }
+
     /// <summary>Delete accounts inactive this long, for example <c>395.00:00:00</c>. Null (the default): never.</summary>
     public TimeSpan? DeleteAfter { get; set; }
 

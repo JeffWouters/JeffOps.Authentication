@@ -218,12 +218,18 @@ public sealed record DeleteInactiveAccountsCommand;
 /// again a notice period later, without telling the user, so they never hold up the others.
 /// </param>
 /// <param name="DeletedWithoutAccess">Accounts deleted that never received access.</param>
-public sealed record InactiveAccountsResult(int Warned, int Deleted, int Kept, int DeletedWithoutAccess = 0);
+/// <param name="Failed">
+/// Accounts whose deletion or notice failed (an exception): skipped, given back, and tried again at a later pass, so one never
+/// holds up the rest.
+/// </param>
+public sealed record InactiveAccountsResult(int Warned, int Deleted, int Kept, int DeletedWithoutAccess = 0, int Failed = 0);
 
 /// <summary>
-/// Safe to run on every instance at once, and again after a crash: each account is claimed before it is deleted or told
-/// (<see cref="IReplayCache"/>, atomic across instances), checked again as stored once claimed, and marked told only while
-/// still unwarned and unused. At most <see cref="BatchSize"/> of each kind per pass.
+/// Safe to run on every instance at once, and again after a crash. An account to delete is held in the replay store
+/// (<see cref="IReplayCache"/>, atomic across instances), then claimed in its own row (<see cref="AccountStatus.Deleting"/>,
+/// only while still due as stored), and only then erased: a sign-in that got there first keeps it, and one that comes later is
+/// refused (its write is conditional on the account being active). A notice is held the same way and marked sent only while
+/// still untold and unused. At most <see cref="BatchSize"/> of each kind per pass; an account that fails is skipped.
 /// </summary>
 public sealed class DeleteInactiveAccountsHandler(
     IAccountRepository accounts,
@@ -251,19 +257,30 @@ public sealed class DeleteInactiveAccountsHandler(
     /// </summary>
     public static readonly TimeSpan NoticeClaim = TimeSpan.FromHours(1);
 
+    private enum Outcome
+    {
+        Skipped,
+        Deleted,
+        Blocked,
+        Failed,
+    }
+
     public async Task<Result<InactiveAccountsResult>> HandleAsync(DeleteInactiveAccountsCommand command, CancellationToken cancellationToken)
     {
         var settings = options.Value.InactiveAccounts;
         var now = time.GetUtcNow();
-        var withoutAccess = settings.DeleteWithoutAccessAfter is { } after
-            ? await DeleteWithoutAccessAsync(now - after, now, cancellationToken).ConfigureAwait(false)
-            : 0;
+        var failed = 0;
+        var withoutAccess = 0;
+        if (settings.DeleteWithoutAccessAfter is { } after)
+        {
+            (withoutAccess, failed) = await DeleteWithoutAccessAsync(now - after, settings.NoAccessRuleSince, now, cancellationToken).ConfigureAwait(false);
+        }
 
         // No notice, no deletion for inactivity: without a channel to tell users, the rule doesn't run at all.
         var channels = notifiers.ToList();
         if (!settings.DeletesInactive || channels.Count == 0)
         {
-            return new InactiveAccountsResult(0, 0, 0, withoutAccess);
+            return new InactiveAccountsResult(0, 0, 0, withoutAccess, failed);
         }
 
         // Told once inactive until a notice period before they are due; deleted once due and told a notice period ago.
@@ -273,29 +290,20 @@ public sealed class DeleteInactiveAccountsHandler(
         var kept = 0;
         foreach (var account in await accounts.ListDueForDeletionAsync(inactiveSince, noticeOver, BatchSize, cancellationToken).ConfigureAwait(false))
         {
-            if (!await ClaimDeletionAsync(account.Id, now, cancellationToken).ConfigureAwait(false))
+            switch (await DeleteClaimedAsync(account, status => accounts.TryClaimInactiveAsync(account.Id, status, inactiveSince, noticeOver, cancellationToken), AccountDeletionReasons.Inactive, now, cancellationToken).ConfigureAwait(false))
             {
-                continue;
-            }
-
-            // Claimed: still due as stored now? A sign-in meanwhile keeps the account.
-            if (await accounts.ReadRetentionStateAsync(account.Id, cancellationToken).ConfigureAwait(false) is not { DeletionNoticeSentAt: { } told } state
-                || state.LastActiveAt > inactiveSince || told > noticeOver || told < state.LastActiveAt)
-            {
-                continue;
-            }
-
-            var result = await delete.HandleAsync(new DeleteAccountCommand(null, account.Id, AccountDeletionReasons.Inactive), cancellationToken).ConfigureAwait(false);
-            if (result.IsSuccess)
-            {
-                deleted++;
-            }
-            else if (result.Error.Type == ErrorType.Conflict)
-            {
-                // Can't be deleted now: back of the queue, the notice void, so a crowd of these never holds up the others and
-                // the user is told afresh before it goes.
-                account.DeferDeletion(now);
-                kept++;
+                case Outcome.Deleted:
+                    deleted++;
+                    break;
+                case Outcome.Blocked:
+                    // Can't be deleted now: back of the queue, the notice void, so a crowd of these never holds up the others and
+                    // the user is told afresh before it goes.
+                    account.DeferDeletion(now);
+                    kept++;
+                    break;
+                case Outcome.Failed:
+                    failed++;
+                    break;
             }
         }
 
@@ -319,14 +327,87 @@ public sealed class DeleteInactiveAccountsHandler(
         var warned = 0;
         foreach (var account in toTell)
         {
-            if (await TellAsync(account, channels, settings, now, cancellationToken).ConfigureAwait(false))
+            try
             {
-                warned++;
+                if (await TellAsync(account, channels, settings, now, cancellationToken).ConfigureAwait(false))
+                {
+                    warned++;
+                }
+            }
+#pragma warning disable CA1031 // One notice that fails (its channel, say) is counted and tried again later; the others still go.
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+#pragma warning restore CA1031
+            {
+                failed++;
             }
         }
 
-        return new InactiveAccountsResult(warned, deleted, kept, withoutAccess);
+        return new InactiveAccountsResult(warned, deleted, kept, withoutAccess, failed);
     }
+
+    /// <summary>
+    /// Deletes one account: held in the replay store, checked for blockers, claimed in its row by <paramref name="claim"/> (given
+    /// the status read), then deleted. A refused or failed deletion gives the row back; a failure is caught here and counted.
+    /// </summary>
+    private async Task<Outcome> DeleteClaimedAsync(Account account, Func<AccountStatus, Task<bool>> claim, string reason, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var claimed = false;
+        try
+        {
+            if (!await ClaimDeletionAsync(account.Id, now, cancellationToken).ConfigureAwait(false))
+            {
+                return Outcome.Skipped;
+            }
+
+            // Blockers first: an account that can't go is never marked as going.
+            if (await IsBlockedAsync(account.Id, cancellationToken).ConfigureAwait(false))
+            {
+                return Outcome.Blocked;
+            }
+
+            // The row itself: still due as stored now? A sign-in that got there first keeps the account.
+            if (!await claim(account.Status).ConfigureAwait(false))
+            {
+                return Outcome.Skipped;
+            }
+
+            claimed = true;
+            var result = await delete.HandleAsync(new DeleteAccountCommand(null, account.Id, reason), cancellationToken).ConfigureAwait(false);
+            if (result.IsSuccess)
+            {
+                return Outcome.Deleted;
+            }
+
+            await accounts.ReleaseDeletionClaimAsync(account.Id, StatusBefore(account), cancellationToken).ConfigureAwait(false);
+            return result.Error.Type == ErrorType.Conflict ? Outcome.Blocked : Outcome.Skipped;
+        }
+#pragma warning disable CA1031 // One account that fails is counted, given back and skipped; the others still go.
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+#pragma warning restore CA1031
+        {
+            accounts.Forget(account);
+            if (claimed)
+            {
+                try
+                {
+                    await accounts.ReleaseDeletionClaimAsync(account.Id, StatusBefore(account), cancellationToken).ConfigureAwait(false);
+                }
+#pragma warning disable CA1031 // Still claimed: the next pass, once the replay hold is over, claims it again from Deleting.
+                catch (Exception releaseFailure) when (releaseFailure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+#pragma warning restore CA1031
+                {
+                }
+            }
+
+            return Outcome.Failed;
+        }
+    }
+
+    /// <summary>The status to give a claimed account back: as read, or, for one a failed pass left claimed, as it would be.</summary>
+    private static AccountStatus StatusBefore(Account account) =>
+        account.Status != AccountStatus.Deleting ? account.Status
+        : account.DisabledByOperator ? AccountStatus.Disabled
+        : AccountStatus.Active;
 
     /// <summary>The notice of one account: claimed, sent, then recorded. Once per account and period of inactivity.</summary>
     private async Task<bool> TellAsync(Account account, List<IAccountDeletionNotifier> channels, InactiveAccountOptions settings, DateTimeOffset now, CancellationToken cancellationToken)
@@ -356,49 +437,54 @@ public sealed class DeleteInactiveAccountsHandler(
         return await accounts.TryMarkNoticeSentAsync(account.Id, account.LastActiveAt, now, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Accounts that never received access, once due: deleted without notice, unless a module gave them access.</summary>
-    private async Task<int> DeleteWithoutAccessAsync(DateTimeOffset createdBefore, DateTimeOffset now, CancellationToken cancellationToken)
+    /// <summary>
+    /// Accounts that never received access, once due: deleted without notice, unless a module gave them access or they were
+    /// created before the rule started (<see cref="InactiveAccountOptions.NoAccessRuleSince"/>).
+    /// </summary>
+    private async Task<(int Deleted, int Failed)> DeleteWithoutAccessAsync(DateTimeOffset createdBefore, DateTimeOffset? since, DateTimeOffset now, CancellationToken cancellationToken)
     {
         var deleted = 0;
+        var failed = 0;
         foreach (var account in await accounts.ListWithoutAccessAsync(createdBefore, BatchSize, cancellationToken).ConfigureAwait(false))
         {
-            if (account.CreatedAt > createdBefore)
+            try
             {
-                continue;
-            }
+                if (account.CreatedAt > createdBefore)
+                {
+                    continue;
+                }
 
-            // A tenant membership, say: access all the same, and from now on it counts as such.
-            if (await HasAccessAsync(account.Id, cancellationToken).ConfigureAwait(false))
-            {
-                await accounts.MarkAccessSeenAsync(account.Id, now, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
+                // Created before the rule started (an instance then may not have recorded its access), or given access by a module
+                // (a tenant membership, say): access all the same, and from now on it counts as such.
+                if (account.CreatedAt <= (since ?? DateTimeOffset.MaxValue) || await HasAccessAsync(account.Id, cancellationToken).ConfigureAwait(false))
+                {
+                    await accounts.MarkAccessSeenAsync(account.Id, now, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
 
-            if (!await ClaimDeletionAsync(account.Id, now, cancellationToken).ConfigureAwait(false))
-            {
-                continue;
+                switch (await DeleteClaimedAsync(account, status => accounts.TryClaimWithoutAccessAsync(account.Id, status, createdBefore, cancellationToken), AccountDeletionReasons.NoAccess, now, cancellationToken).ConfigureAwait(false))
+                {
+                    case Outcome.Deleted:
+                        deleted++;
+                        break;
+                    case Outcome.Blocked:
+                        // It runs a tenant, or an organization manages it: that is access too.
+                        await accounts.MarkAccessSeenAsync(account.Id, now, cancellationToken).ConfigureAwait(false);
+                        break;
+                    case Outcome.Failed:
+                        failed++;
+                        break;
+                }
             }
-
-            // Claimed: still without access as stored now? A sign-in to a client meanwhile keeps it.
-            if (await accounts.ReadRetentionStateAsync(account.Id, cancellationToken).ConfigureAwait(false) is not { AccessSeenAt: null } state
-                || state.LastActiveAt > createdBefore)
+#pragma warning disable CA1031 // One account that fails is counted and skipped; the others still go.
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+#pragma warning restore CA1031
             {
-                continue;
-            }
-
-            var result = await delete.HandleAsync(new DeleteAccountCommand(null, account.Id, AccountDeletionReasons.NoAccess), cancellationToken).ConfigureAwait(false);
-            if (result.IsSuccess)
-            {
-                deleted++;
-            }
-            else if (result.Error.Type == ErrorType.Conflict)
-            {
-                // It runs a tenant, or an organization manages it: that is access too.
-                await accounts.MarkAccessSeenAsync(account.Id, now, cancellationToken).ConfigureAwait(false);
+                failed++;
             }
         }
 
-        return deleted;
+        return (deleted, failed);
     }
 
     private async Task<bool> ClaimDeletionAsync(Guid accountId, DateTimeOffset now, CancellationToken cancellationToken) =>

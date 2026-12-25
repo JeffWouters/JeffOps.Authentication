@@ -52,6 +52,33 @@ public interface IAccountRepository
     /// <summary>Records that the account received access, unless that is recorded already. Saved at once.</summary>
     Task MarkAccessSeenAsync(Guid accountId, DateTimeOffset now, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// Saves what a sign-in or token use changed on <paramref name="account"/> (<see cref="Account.RecordActivity"/>,
+    /// <see cref="Account.RecordAccess"/>), only while the stored account is still active. False when it isn't: it is being
+    /// deleted, disabled or gone since it was read; nothing is saved then, and the use is to be refused.
+    /// </summary>
+    Task<bool> TrySaveUseAsync(Account account, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Claims an account that never received access for deletion (<see cref="AccountStatus.Deleting"/>), atomically and only if,
+    /// as stored, its status is still <paramref name="status"/>, it still has no access and was last active at or before
+    /// <paramref name="createdBefore"/>. True when this caller holds it.
+    /// </summary>
+    Task<bool> TryClaimWithoutAccessAsync(Guid accountId, AccountStatus status, DateTimeOffset createdBefore, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Claims an inactive account for deletion (<see cref="AccountStatus.Deleting"/>), atomically and only if, as stored, its
+    /// status is still <paramref name="status"/>, it is still inactive since <paramref name="inactiveSince"/> and its user was
+    /// told before <paramref name="warnedBefore"/> in this period. True when this caller holds it.
+    /// </summary>
+    Task<bool> TryClaimInactiveAsync(Guid accountId, AccountStatus status, DateTimeOffset inactiveSince, DateTimeOffset warnedBefore, CancellationToken cancellationToken);
+
+    /// <summary>Gives a claimed account back (its deletion was refused or failed): its status becomes <paramref name="status"/> again.</summary>
+    Task ReleaseDeletionClaimAsync(Guid accountId, AccountStatus status, CancellationToken cancellationToken);
+
+    /// <summary>Stops tracking <paramref name="account"/> in this unit of work, after a change to it failed to save.</summary>
+    void Forget(Account account);
+
     void Add(Account account);
 
     void Remove(Account account);

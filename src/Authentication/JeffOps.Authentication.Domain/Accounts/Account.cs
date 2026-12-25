@@ -11,6 +11,12 @@ public enum AccountStatus
 
     /// <summary>Disabled by an operator.</summary>
     Disabled = 2,
+
+    /// <summary>
+    /// Being deleted for inactivity or for never having received access: claimed by the sweep, so a sign-in meanwhile is
+    /// refused instead of racing the deletion.
+    /// </summary>
+    Deleting = 3,
 }
 
 /// <summary>A user of the platform. Credentials live elsewhere: external logins here, local credentials in LocalAccounts.</summary>
@@ -161,11 +167,16 @@ public sealed class Account : AggregateRoot<Guid>
     }
 
     /// <summary>
-    /// Disables the account. Returns false when nothing changed: it already was disabled (for an operator: by an operator). An
+    /// Disables the account. Returns false when nothing changed: it already was disabled (for an operator: by an operator), or it is being deleted. An
     /// operator disabling an account provisioning disabled takes the disable over, so provisioning can't undo it.
     /// </summary>
     public bool Disable(DateTimeOffset now, bool byOperator = false)
     {
+        if (Status == AccountStatus.Deleting)
+        {
+            return false;
+        }
+
         if (Status == AccountStatus.Disabled)
         {
             if (!byOperator || DisabledByOperator)
@@ -186,12 +197,12 @@ public sealed class Account : AggregateRoot<Guid>
     }
 
     /// <summary>
-    /// Re-enables a disabled or locked account. Returns false when nothing changed: it already was active, or an operator
+    /// Re-enables a disabled or locked account. Returns false when nothing changed: it already was active or is being deleted, or an operator
     /// disabled it and <paramref name="byOperator"/> is false.
     /// </summary>
     public bool Enable(DateTimeOffset now, bool byOperator = true)
     {
-        if (Status == AccountStatus.Active || (DisabledByOperator && !byOperator))
+        if (Status is AccountStatus.Active or AccountStatus.Deleting || (DisabledByOperator && !byOperator))
         {
             return false;
         }

@@ -86,8 +86,15 @@ public sealed class ExchangePatHandler(
 
         sessions.AddTenantClaims(claims, standing.Value);
 
+        // A PAT exchange is access and activity, saved only while the account is still active (a sweep deleting it wins).
+        var accessed = account.RecordAccess(now);
+        var active = account.RecordActivity(now);
+        if ((active || accessed) && !await accounts.TrySaveUseAsync(account, cancellationToken).ConfigureAwait(false))
+        {
+            return Error.Unauthorized(GrantErrors.AccountInactive, "This account is not active.");
+        }
+
         pat.MarkUsed(now);
-        account.RecordActivity(now);
         await unitOfWork.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
 
         return new IssuedIdentity(account.Id.ToString(), claims, command.Scopes)

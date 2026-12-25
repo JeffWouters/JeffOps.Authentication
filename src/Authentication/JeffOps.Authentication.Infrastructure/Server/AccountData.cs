@@ -110,6 +110,12 @@ internal sealed partial class InactiveAccountMaintenance(
             {
                 LogPass(logger, result.Value.Warned, result.Value.Deleted, result.Value.Kept, result.Value.DeletedWithoutAccess);
             }
+
+            // Counts only: which accounts failed is never logged (their ids would lead to their addresses).
+            if (result.IsSuccess && result.Value.Failed > 0)
+            {
+                LogAccountsFailed(logger, result.Value.Failed);
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -125,6 +131,9 @@ internal sealed partial class InactiveAccountMaintenance(
 
     [LoggerMessage(EventId = 8841, Level = LogLevel.Information, Message = "Inactive accounts: warned {Warned}, deleted {Deleted}, kept {Kept} that can't be deleted now; deleted {DeletedWithoutAccess} that never received access.")]
     private static partial void LogPass(ILogger logger, int warned, int deleted, int kept, int deletedWithoutAccess);
+
+    [LoggerMessage(EventId = 8844, Level = LogLevel.Warning, Message = "Inactive accounts: {Failed} could not be deleted or told this pass; skipped, tried again later.")]
+    private static partial void LogAccountsFailed(ILogger logger, int failed);
 
     [LoggerMessage(EventId = 8843, Level = LogLevel.Warning, Message = "Inactive accounts: deleting them is configured, but no IAccountDeletionNotifier is registered to tell their users; that rule does not run.")]
     private static partial void LogNoNoticeChannel(ILogger logger);

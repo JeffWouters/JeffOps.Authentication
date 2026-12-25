@@ -30,7 +30,6 @@ public sealed record StartSessionCommand(
 
 public sealed class StartSessionHandler(
     IAccountRepository accounts,
-    IUnitOfWork unitOfWork,
     IEndedSessions endedSessions,
     SessionBuilder sessions,
     JeffOps.Authentication.Application.Federation.ProviderSessionGuard providerSessions,
@@ -121,11 +120,13 @@ public sealed class StartSessionHandler(
         // A client gets a code (and with it tokens) for this sign-in: the account has received access, which keeps it from the
         // deletion of accounts that never did (InactiveAccounts.DeleteWithoutAccessAfter). Authn's own pages sign in with
         // the sign-in cookie only and never come here.
+        // Saved only while the account is still active: a sweep that claimed it for deletion meanwhile wins, and the sign-in is
+        // refused like any for an inactive account, not failed.
         var accessed = command.ClientId is not null && account.RecordAccess(time.GetUtcNow());
         var active = account.RecordActivity(time.GetUtcNow());
-        if (active || accessed)
+        if ((active || accessed) && !await accounts.TrySaveUseAsync(account, cancellationToken).ConfigureAwait(false))
         {
-            await unitOfWork.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            return Error.Unauthorized(GrantErrors.AccountInactive, "This account is not active.");
         }
 
         await events.PublishAsync(

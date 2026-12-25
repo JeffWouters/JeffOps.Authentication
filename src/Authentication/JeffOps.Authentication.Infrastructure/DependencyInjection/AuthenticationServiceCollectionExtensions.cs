@@ -351,7 +351,7 @@ public static class AuthenticationServiceCollectionExtensions
         server.Scopes.Add(AccountApi.Scope);
     }
 
-    private sealed class TokenServerOptionsValidator(IHostEnvironment environment, Abstractions.Claims.ClaimNames names) : IValidateOptions<TokenServerOptions>
+    private sealed class TokenServerOptionsValidator(IHostEnvironment environment, Abstractions.Claims.ClaimNames names, TimeProvider time) : IValidateOptions<TokenServerOptions>
     {
         public ValidateOptionsResult Validate(string? name, TokenServerOptions options)
         {
@@ -447,6 +447,14 @@ public static class AuthenticationServiceCollectionExtensions
             if (inactive.DeleteWithoutAccessAfter is { } withoutAccess && withoutAccess < TimeSpan.FromDays(1))
             {
                 failures.Add("InactiveAccounts: DeleteWithoutAccessAfter must be at least a day.");
+            }
+
+            // A since in the future by more than the deploy margin (a typo of the year) would keep the rule off for good; one
+            // without the UTC offset would be read in the host's zone. Both are refused at startup, as is a rule without one.
+            if (inactive.DeleteWithoutAccessAfter is not null
+                && (inactive.NoAccessRuleSince is not { } since || since.Offset != TimeSpan.Zero || since > time.GetUtcNow().AddDays(2)))
+            {
+                failures.Add("InactiveAccounts: DeleteWithoutAccessAfter needs NoAccessRuleSince, a UTC time (ending in Z) no later than two days from now.");
             }
 
             if (inactive.Enabled && inactive.CheckInterval <= TimeSpan.Zero)

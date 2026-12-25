@@ -184,7 +184,11 @@ public sealed class TenancyTests : IAsyncDisposable
     public async Task A_member_who_never_signed_in_to_a_client_is_kept_and_an_accepted_invitation_loses_the_address_with_the_account()
     {
         await StartAsync(
-            new() { ["JeffOps:TokenServer:InactiveAccounts:DeleteWithoutAccessAfter"] = "30.00:00:00" },
+            new()
+            {
+                ["JeffOps:TokenServer:InactiveAccounts:DeleteWithoutAccessAfter"] = "30.00:00:00",
+                ["JeffOps:TokenServer:InactiveAccounts:NoAccessRuleSince"] = DateTimeOffset.UtcNow.AddMinutes(-5).ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+            },
             configure: builder => builder.Services.Remove(builder.Services.Single(service => service.ImplementationType == typeof(Infrastructure.Server.InactiveAccountMaintenance))));
         var operatorToken = await OperatorTokenAsync();
         var admin = await _host.CreateAccountAsync("admin@contoso.test");
