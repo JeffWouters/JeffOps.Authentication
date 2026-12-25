@@ -68,8 +68,10 @@ public sealed class ProviderSessionGuard(
         {
             OccurredAt = now,
             Details = new Dictionary<string, string?> { ["session"] = sessionId },
-        }, cancellationToken).ConfigureAwait(false);
-        await notifier.SessionEndedAsync(accountId, sessionId, cancellationToken).ConfigureAwait(false);
+        }, CancellationToken.None).ConfigureAwait(false);
+
+        // The session has ended: an aborted request mustn't lose its audit entry or the clients' logout.
+        await notifier.SessionEndedAsync(accountId, sessionId, CancellationToken.None).ConfigureAwait(false);
         return check;
     }
 }

@@ -1,6 +1,7 @@
 using JeffOps.Authentication.Application.Abstractions;
 using JeffOps.Authentication.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace JeffOps.Authentication.Infrastructure.Server;
 
@@ -33,7 +34,7 @@ public sealed class EndedSession
 /// Ended sessions in the token server's database. An entry is needed only while the session's tokens could still be
 /// refreshed, so <see cref="StoreMaintenance"/> prunes entries older than the session lifetime.
 /// </summary>
-internal sealed class DatabaseEndedSessions(AuthenticationDbContext db) : IEndedSessions
+internal sealed partial class DatabaseEndedSessions(AuthenticationDbContext db, ILogger<DatabaseEndedSessions> logger) : IEndedSessions
 {
     public Task<bool> IsEndedAsync(string sessionId, CancellationToken cancellationToken) =>
         db.EndedSessions.AnyAsync(session => session.SessionId == sessionId, cancellationToken);
@@ -64,8 +65,20 @@ internal sealed class DatabaseEndedSessions(AuthenticationDbContext db) : IEnded
             }
         }
 
-        // Then the provider's refresh token kept for the session goes at once, not at the next maintenance pass, also when
-        // the session was already recorded as ended.
-        await db.ProviderSessions.Where(entry => entry.SessionId == sessionId).ExecuteDeleteAsync(CancellationToken.None).ConfigureAwait(false);
+        // Then the provider's refresh token kept for the session goes at once, also when the session was already recorded as
+        // ended. Best effort: the session has ended either way, and StoreMaintenance removes provider rows of ended sessions.
+        try
+        {
+            await db.ProviderSessions.Where(entry => entry.SessionId == sessionId).ExecuteDeleteAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // The session is recorded as ended; a leftover row is removed by maintenance.
+        catch (Exception exception)
+#pragma warning restore CA1031
+        {
+            LogProviderRowKept(logger, exception);
+        }
     }
+
+    [LoggerMessage(EventId = 8835, Level = LogLevel.Warning, Message = "Deleting an ended session's provider refresh token failed; store maintenance removes it.")]
+    private static partial void LogProviderRowKept(ILogger logger, Exception exception);
 }

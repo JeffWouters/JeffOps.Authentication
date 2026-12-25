@@ -409,12 +409,14 @@ public sealed class FederationTests
         var session = SessionOf(tokens);
         await using var optionsScope = downstream.Services.CreateAsyncScope();
         var options = optionsScope.ServiceProvider.GetRequiredService<DbContextOptions<AuthenticationDbContext>>();
-        await using var failing = new AuthenticationDbContext(new DbContextOptionsBuilder<AuthenticationDbContext>(options).AddInterceptors(new FailingProviderSessionDelete()).Options);
+        await using var failing = new AuthenticationDbContext(new DbContextOptionsBuilder<AuthenticationDbContext>(options).AddInterceptors(new FailingWrites { Fails = "DELETE", Table = "ProviderSessions", On = true }).Options);
         var accountId = await failing.ProviderSessions.Where(entry => entry.SessionId == session).Select(entry => entry.AccountId).SingleAsync(TestContext.Current.CancellationToken);
 
-        // The provider's row can't be deleted (a transient error, the process stopping): the session is ended regardless.
-        await Should.ThrowAsync<InvalidOperationException>(() =>
-            new JeffOps.Authentication.Infrastructure.Server.DatabaseEndedSessions(failing).EndAsync(session, accountId, downstream.Time.GetUtcNow(), TestContext.Current.CancellationToken));
+        // The provider's row can't be deleted (a transient error): the session is ended regardless, the row left to maintenance.
+        await new JeffOps.Authentication.Infrastructure.Server.DatabaseEndedSessions(
+                failing, Microsoft.Extensions.Logging.Abstractions.NullLogger<JeffOps.Authentication.Infrastructure.Server.DatabaseEndedSessions>.Instance)
+            .EndAsync(session, accountId, downstream.Time.GetUtcNow(), TestContext.Current.CancellationToken);
+        (await failing.ProviderSessions.CountAsync(entry => entry.SessionId == session, TestContext.Current.CancellationToken)).ShouldBe(1);
 
         await using var scope = downstream.Services.CreateAsyncScope();
         (await scope.ServiceProvider.GetRequiredService<IEndedSessions>().IsEndedAsync(session, TestContext.Current.CancellationToken)).ShouldBeTrue();
@@ -422,15 +424,83 @@ public sealed class FederationTests
         refused.Error.ShouldBe("invalid_grant", refused.Body.ToString());
     }
 
-    /// <summary>Fails every delete of provider sessions.</summary>
-    private sealed class FailingProviderSessionDelete : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    [Fact]
+    public async Task A_refused_session_whose_ended_row_can_t_be_stored_is_refused_again_at_the_next_refresh()
     {
+        var writes = new FailingWrites { Fails = "INSERT", Table = "EndedSessions" };
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(
+            upstream,
+            configureProvider: provider => provider.SessionCheckInterval = TimeSpan.FromMinutes(15),
+            configure: builder => builder.Services.ConfigureDbContext<AuthenticationDbContext>(options => options.AddInterceptors(writes)));
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        var tokens = await SignInForTokensAsync(downstream, upstream, upstreamAccount.Id);
+        var session = SessionOf(tokens);
+
+        // The provider refuses the session, and the ended session can't be stored: no tokens, and the provider's row stays.
+        await upstream.WithAccountAsync(upstreamAccount.Id, account => account.Disable(upstream.Time.GetUtcNow()));
+        Advance(TimeSpan.FromMinutes(16), upstream, downstream);
+        writes.On = true;
+        using (var failed = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["grant_type"] = "refresh_token", ["refresh_token"] = tokens.RefreshToken!, ["client_id"] = TokenServerHost.BffClient, ["client_secret"] = TokenServerHost.BffSecret,
+        }))
+        {
+            // The test server hands the request's exception to the caller; a real host answers 500.
+            // (wrapped in a DbUpdateException or not, depending on the database's batching).
+            var failure = await Should.ThrowAsync<Exception>(
+                () => downstream.Client.PostAsync(new Uri("connect/token", UriKind.Relative), failed, TestContext.Current.CancellationToken));
+            (failure as InvalidOperationException ?? failure.InnerException).ShouldBeOfType<InvalidOperationException>();
+        }
+
+        await using (var scope = downstream.Services.CreateAsyncScope())
+        {
+            (await scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>().ProviderSessions
+                .CountAsync(entry => entry.SessionId == session, TestContext.Current.CancellationToken)).ShouldBe(1, "the session stays checked with its provider");
+        }
+
+        // The next refresh asks the provider again and is refused again; now the session is recorded as ended.
+        writes.On = false;
+        var again = await downstream.RefreshAsync(tokens.RefreshToken!);
+        again.Error.ShouldBe("invalid_grant", again.Body.ToString());
+        await using var after = downstream.Services.CreateAsyncScope();
+        (await after.ServiceProvider.GetRequiredService<IEndedSessions>().IsEndedAsync(session, TestContext.Current.CancellationToken)).ShouldBeTrue();
+        (await after.ServiceProvider.GetRequiredService<AuthenticationDbContext>().ProviderSessions
+            .CountAsync(entry => entry.SessionId == session, TestContext.Current.CancellationToken)).ShouldBe(0);
+    }
+
+    /// <summary>Fails the writes of one kind (<see cref="Fails"/>: INSERT or DELETE) to one table while <see cref="On"/>.</summary>
+    private sealed class FailingWrites : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        public required string Fails { get; init; }
+
+        public required string Table { get; init; }
+
+        public bool On { get; set; }
+
         public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> NonQueryExecutingAsync(
             System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
-            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result, CancellationToken cancellationToken = default) =>
-            command.CommandText.TrimStart().StartsWith("DELETE", StringComparison.OrdinalIgnoreCase) && command.CommandText.Contains("ProviderSessions", StringComparison.Ordinal)
-                ? throw new InvalidOperationException("The database is unavailable.")
-                : base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            Check(command);
+            return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader>> ReaderExecutingAsync(
+            System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            Check(command);
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+
+        private void Check(System.Data.Common.DbCommand command)
+        {
+            if (On && command.CommandText.Contains(Fails + " ", StringComparison.OrdinalIgnoreCase) && command.CommandText.Contains(Table, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException("The database is unavailable.");
+            }
+        }
     }
 
     [Fact]

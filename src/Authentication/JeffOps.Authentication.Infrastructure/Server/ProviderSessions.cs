@@ -146,9 +146,9 @@ internal sealed partial class DatabaseProviderSessionChecks(
         }
         catch (OpenIddictExceptions.ProtocolException exception) when (IsRefusal(exception))
         {
+            // The entry stays: ending the session (IEndedSessions.EndAsync) records it as ended first and deletes it after,
+            // so a failure in between leaves a session that is refused again at its next check, never one left unchecked.
             LogRefused(logger, entry.Provider, exception.Error);
-            db.ProviderSessions.Remove(entry);
-            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             return new ProviderSessionCheck(false);
         }
 #pragma warning disable CA1031 // Anything else (unreachable, too slow, a server error, this server's own client refused) is no verdict on the user.
