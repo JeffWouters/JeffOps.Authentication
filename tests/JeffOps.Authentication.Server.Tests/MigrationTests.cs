@@ -15,6 +15,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace JeffOps.Authentication.Server.Tests;
 
@@ -152,5 +153,42 @@ public sealed class MigrationTests
         database.ProviderName.ShouldBe("Microsoft.EntityFrameworkCore.SqlServer");
         (await database.GetPendingMigrationsAsync(TestContext.Current.CancellationToken)).ShouldBeEmpty();
         (await database.GetAppliedMigrationsAsync(TestContext.Current.CancellationToken)).ShouldNotBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_start_with_nothing_to_migrate_takes_no_migration_lock_and_rewrites_no_scope()
+    {
+        var logs = new MalformedRequestTests.LevelledLogs();
+        await using var host = await TokenServerHost.StartAsync(configure: builder =>
+        {
+            builder.Logging.SetMinimumLevel(Microsoft.Extensions.Logging.LogLevel.Debug);
+            builder.Services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(logs);
+        });
+        var ct = TestContext.Current.CancellationToken;
+        var tokens = await ScopeTokensAsync(host);
+        var locks = Locks(logs);
+        if (TestDatabase.SqlServer)
+        {
+            locks.ShouldBeGreaterThan(0, "the first start migrated, under the lock");
+        }
+
+        // Another replica starting on the same, migrated and seeded, database.
+        var startup = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetServices<Microsoft.Extensions.Hosting.IHostedService>(host.Services)
+            .Single(service => service.GetType().Name == "AuthenticationStartup");
+        await startup.StartAsync(ct);
+
+        (await ScopeTokensAsync(host)).ShouldBe(tokens, "no scope written: configuration didn't change them");
+        Locks(logs).ShouldBe(locks, "no migration lock taken: nothing was pending");
+    }
+
+    private static int Locks(MalformedRequestTests.LevelledLogs logs) =>
+        logs.Messages.Count(message => message.Contains("exclusive lock for migration", StringComparison.OrdinalIgnoreCase));
+
+    private static async Task<List<string?>> ScopeTokensAsync(TokenServerHost host)
+    {
+        await using var scope = host.Services.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>()
+            .Set<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreScope>()
+            .OrderBy(entry => entry.Name).Select(entry => entry.ConcurrencyToken).ToListAsync(TestContext.Current.CancellationToken);
     }
 }

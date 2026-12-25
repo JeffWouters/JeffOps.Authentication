@@ -27,6 +27,9 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
   longer holds the sign-out page. Ending all of an account's sessions still waits for the first attempt.
 - **ETag on discovery and the key set** (PERF-AUTHN-9). Both carry an ETag (a hash of the document) next to the
   five-minute `Cache-Control`; a request with a matching `If-None-Match` is answered 304 without a body.
+- **Cheaper starts** (PERF-AUTHN-12). With `migrateOnStartup`, every SQL Server persistence package reads the pending
+  migrations first and takes EF's migration lock only when one is pending. Seeding rewrites a scope only when configuration
+  changed it.
 
 ### Security
 
