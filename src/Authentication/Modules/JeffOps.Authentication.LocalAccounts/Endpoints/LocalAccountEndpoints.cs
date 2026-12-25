@@ -136,6 +136,7 @@ public static class LocalAccountEndpointRouteBuilderExtensions
         var result = await handler.HandleAsync(new PasswordSignInCommand(email, form["password"].ToString()), context.RequestAborted).ConfigureAwait(false);
         if (result.IsFailure)
         {
+            LogFailure(context, null, null, returnUrl, "password", "signin_failed");
             return BackToLogin(returnUrl, "signin_failed");
         }
 
@@ -155,12 +156,14 @@ public static class LocalAccountEndpointRouteBuilderExtensions
             case LocalSignInStatus.EmailNotVerified:
                 return BackToLogin(returnUrl, "email_not_verified");
             case LocalSignInStatus.AccountInactive:
+                LogFailure(context, result.Value, null, returnUrl, "password", "account_inactive");
                 return BackToLogin(returnUrl, "account_inactive");
             case LocalSignInStatus.SsoRequired:
                 return BackToLogin(returnUrl, "sso_required");
             default:
                 // A locked account answers like a wrong password (it still can't sign in): the answer never tells which
                 // addresses have accounts.
+                LogFailure(context, result.Value, null, returnUrl, "password", "invalid_credentials");
                 return BackToLogin(returnUrl, "invalid_credentials");
         }
     }
@@ -203,6 +206,7 @@ public static class LocalAccountEndpointRouteBuilderExtensions
         }
 
         var error = result.IsSuccess && result.Value.Status == LocalSignInStatus.LockedOut ? "locked_out" : "invalid_code";
+        LogFailure(context, result.Value, pending.AccountId, returnUrl, "second_factor", error);
         var method = string.Equals(form["method"].ToString(), "email", StringComparison.Ordinal) ? "email" : "authenticator";
         return Results.Redirect($"{CodePage}?returnUrl={Uri.EscapeDataString(returnUrl)}&method={method}&error={error}");
     }
@@ -388,6 +392,31 @@ public static class LocalAccountEndpointRouteBuilderExtensions
         passkey.IsUserVerified, passkey.IsBackupEligible, passkey.IsBackedUp, passkey.AttestationObject, passkey.ClientDataJson);
 
     // ---- Helpers -------------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// A local sign-in step that did not succeed, as a security event (AZ-3): a lockout as <see cref="SecurityEvents.Lockout"/>,
+    /// anything else as <see cref="SecurityEvents.SignInFailed"/>. The address typed is never written, only the account's id
+    /// when the step found one.
+    /// </summary>
+    private static void LogFailure(HttpContext context, LocalSignInResult? result, Guid? accountId, string returnUrl, string step, string reason)
+    {
+        var logger = SecurityEvents.Logger(context.RequestServices.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>());
+        var account = result?.AccountId ?? accountId;
+        if (result?.Status == LocalSignInStatus.LockedOut && account is { } locked)
+        {
+            SecurityEvents.Lockout(logger, locked, step);
+            return;
+        }
+
+        var options = context.RequestServices.GetRequiredService<IOptions<TokenServerOptions>>().Value;
+        SecurityEvents.SignInFailed(
+            logger,
+            account?.ToString() ?? "-",
+            ClientProviders.ForReturnUrl(options, returnUrl)?.ClientId ?? SecurityEvents.UnknownClient,
+            ClientProviders.Local,
+            reason,
+            silent: false);
+    }
 
     private static async Task SignInAsync(HttpContext context, LocalSignInResult result)
     {

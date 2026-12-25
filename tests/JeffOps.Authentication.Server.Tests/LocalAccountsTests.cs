@@ -82,6 +82,31 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Failed_passwords_and_lockouts_are_security_events_without_the_address()
+    {
+        var logs = new RecordingLogs();
+        var host = await StartAsync(logs: logs);
+        using var browser = new Browser(host);
+        var ada = await RegisterVerifiedAsync(host, "ada@example.com");
+
+        (await LoginAsync(browser, "nobody@example.com", Password)).ShouldContain("error=invalid_credentials");
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            (await LoginAsync(browser, "ada@example.com", "wrong password!")).ShouldContain("error=invalid_credentials");
+        }
+
+        (await LoginAsync(browser, "ada@example.com", Password)).ShouldContain("error=invalid_credentials");
+
+        var lines = logs.Entries.Where(entry => entry.Category == JeffOps.Authentication.Application.SecurityEvents.Category).Select(entry => entry.Message).ToList();
+        lines.ShouldBe([
+            "sec:sign_in_failed account=- client=- provider=local reason=invalid_credentials silent=False",
+            .. Enumerable.Repeat($"sec:sign_in_failed account={ada} client=- provider=local reason=invalid_credentials silent=False", 4),
+            $"sec:lockout account={ada} step=password",
+        ]);
+        lines.ShouldAllBe(line => !line.Contains("example.com", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Registering_a_taken_email_answers_the_same_and_tells_the_owner()
     {
         var host = await StartAsync();

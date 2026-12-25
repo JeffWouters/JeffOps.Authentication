@@ -52,12 +52,12 @@ public sealed class PasswordSignInHandler(
         if (credential is null)
         {
             PasswordHasher.VerifyNothing(command.Password, settings.HashIterations);
-            return new LocalSignInResult(LocalSignInStatus.LockedOut);
+            return new LocalSignInResult(LocalSignInStatus.LockedOut, account.Id);
         }
 
         if (!credential.VerifyPassword(command.Password ?? string.Empty, settings.HashIterations))
         {
-            return LocalSignInResult.Failed;
+            return new LocalSignInResult(LocalSignInStatus.Failed, account.Id);
         }
 
         // The count resets only when the sign-in is complete: with a second factor (authenticator or emailed code) still to
@@ -192,7 +192,7 @@ public sealed class SecondFactorHandler(
         credential = await AttemptReservation.ReserveAsync(credentials, unitOfWork, command.AccountId, now, options.Value.Lockout(), cancellationToken).ConfigureAwait(false);
         if (credential is null)
         {
-            return new LocalSignInResult(LocalSignInStatus.LockedOut);
+            return new LocalSignInResult(LocalSignInStatus.LockedOut, command.AccountId);
         }
 
         bool accepted;

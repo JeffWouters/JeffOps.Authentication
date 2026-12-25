@@ -149,6 +149,34 @@ public sealed class AccountDeletionTests
     }
 
     [Fact]
+    public async Task A_deletion_by_the_retention_rules_is_a_security_event_with_the_account_id_only()
+    {
+        var logs = new RecordingLogs();
+        await using var server = await StartSweepingAsync(Rules(), notices: null, builder =>
+            builder.Services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(logs));
+        var unused = await server.CreateAccountAsync("unused@example.com");
+        var other = await server.CreateAccountAsync("other@example.com");
+
+        server.Time.Advance(TimeSpan.FromDays(30));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 2));
+
+        // Deleted on request: audited, but no retention event.
+        var later = await server.CreateAccountAsync("later@example.com");
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            (await scope.ServiceProvider.GetRequiredService<ICommandHandler<DeleteAccountCommand>>()
+                .HandleAsync(new DeleteAccountCommand(later.Id, later.Id, AccountDeletionReasons.Requested), TestContext.Current.CancellationToken)).IsSuccess.ShouldBeTrue();
+        }
+
+        var lines = logs.Entries.Where(entry => entry.Category == Application.SecurityEvents.Category).Select(entry => entry.Message).ToList();
+        lines.Order(StringComparer.Ordinal).ShouldBe(new[]
+        {
+            $"sec:account_deleted_retention account={unused.Id} rule={AccountDeletionReasons.NoAccess}",
+            $"sec:account_deleted_retention account={other.Id} rule={AccountDeletionReasons.NoAccess}",
+        }.Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public async Task An_account_a_module_gave_access_is_kept_and_counts_as_having_received_access()
     {
         var withAccess = new HashSet<Guid>();

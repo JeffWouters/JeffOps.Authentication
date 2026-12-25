@@ -200,12 +200,27 @@ internal static partial class FederationEndpoints
         // A silent sign-in (SilentSignIn) shows no page: whatever goes wrong, the return URL (the client's authorization
         // request, local) answers the client with an error instead of the login page.
         var silent = SilentSignIn.RequestedIn(returnUrl);
-        IResult Failed(string error) => silent ? Results.Redirect(returnUrl) : BackToLogin(returnUrl, error);
+        string? signedInProvider = null;
+        Guid? silentAccount = null;
+        IResult Failed(string error)
+        {
+            // A security event (AZ-3): the account only when a silent round knew it, the client only when it is configured.
+            SecurityEvents.SignInFailed(
+                SecurityEvents.Logger(loggers),
+                silentAccount?.ToString() ?? "-",
+                ClientProviders.ForReturnUrl(options.Value, returnUrl)?.ClientId ?? SecurityEvents.UnknownClient,
+                signedInProvider ?? "-",
+                error,
+                silent);
+            return silent ? Results.Redirect(returnUrl) : BackToLogin(returnUrl, error);
+        }
 
         if (result.Principal is not { } principal || principal.GetClaim(Claims.Private.ProviderName) is not { } provider)
         {
             return Failed("provider_error");
         }
+
+        signedInProvider = provider;
 
         var mapper = mappers.FirstOrDefault(candidate => candidate.Providers.Any(known => string.Equals(known.Name, provider, StringComparison.Ordinal)));
         if (mapper is null)
@@ -231,7 +246,6 @@ internal static partial class FederationEndpoints
         // signed in just now, so prompt=login and max_age still ask). Anything else, such as someone else's session at the
         // provider, changes nothing here: no account is created and no one is signed in.
         DateTimeOffset? silentlySignedInAt = null;
-        Guid? silentAccount = null;
         AuthenticationProperties? silentCookie = null;
         if (silent)
         {
