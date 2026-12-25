@@ -55,6 +55,52 @@ public sealed class DiscoveryTests
         response.Headers.CacheControl.NoStore.ShouldBeFalse();
         response.Headers.CacheControl.MaxAge.ShouldBe(TimeSpan.FromMinutes(5));
     }
+
+    [Theory]
+    [InlineData(".well-known/openid-configuration")]
+    [InlineData(".well-known/jwks")]
+    public async Task A_cache_holding_the_current_document_is_answered_304_without_a_body(string path)
+    {
+        await using var server = await TokenServerHost.StartAsync();
+        var ct = TestContext.Current.CancellationToken;
+        using var first = await server.Client.GetAsync(new Uri(path, UriKind.Relative), ct);
+        var etag = first.Headers.ETag.ShouldNotBeNull();
+
+        using var current = new HttpRequestMessage(HttpMethod.Get, path);
+        current.Headers.IfNoneMatch.Add(etag);
+        using var revalidated = await server.Client.SendAsync(current, ct);
+        revalidated.StatusCode.ShouldBe(HttpStatusCode.NotModified);
+        (await revalidated.Content.ReadAsByteArrayAsync(ct)).ShouldBeEmpty();
+        revalidated.Headers.CacheControl!.MaxAge.ShouldBe(TimeSpan.FromMinutes(5));
+
+        using var stale = new HttpRequestMessage(HttpMethod.Get, path);
+        stale.Headers.IfNoneMatch.Add(new System.Net.Http.Headers.EntityTagHeaderValue("\"something-else\""));
+        using var refetched = await server.Client.SendAsync(stale, ct);
+        refetched.StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await refetched.Content.ReadAsStringAsync(ct)).ShouldBe(await first.Content.ReadAsStringAsync(ct));
+    }
+
+    [Fact]
+    public async Task The_key_set_s_etag_changes_when_a_key_is_published()
+    {
+        await using var server = await TokenServerHost.StartAsync();
+        var ct = TestContext.Current.CancellationToken;
+        async Task<string> ETagAsync(string path)
+        {
+            using var response = await server.Client.GetAsync(new Uri(path, UriKind.Relative), ct);
+            return response.Headers.ETag.ShouldNotBeNull().Tag;
+        }
+
+        var before = await ETagAsync(".well-known/jwks");
+        (await ETagAsync(".well-known/openid-configuration")).ShouldNotBe(before, "a hash of each document");
+        (await ETagAsync(".well-known/jwks")).ShouldBe(before, "the same document, the same tag");
+
+        server.Time.Advance(TimeSpan.FromDays(31));
+        await Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetServices<Microsoft.Extensions.Hosting.IHostedService>(server.Services).OfType<JeffOps.Authentication.Infrastructure.Keys.KeyRotationService>().Single()
+            .RotateOnceAsync(ct);
+
+        (await ETagAsync(".well-known/jwks")).ShouldNotBe(before, "a new key is published");
+    }
 }
 
 public sealed class ClientCredentialsTests
