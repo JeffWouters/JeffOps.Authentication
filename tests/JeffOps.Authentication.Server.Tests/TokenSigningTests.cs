@@ -75,6 +75,56 @@ public sealed class TokenSigningTests
     }
 
     [Fact]
+    public async Task With_local_signing_off_every_token_is_signed_by_the_remote_key_as_before()
+    {
+        var remote = new RemoteKey();
+        await using var server = await StartAsync(remote, new() { [LocalSigning] = "false" });
+        var account = await server.CreateAccountAsync();
+
+        var (location, verifier) = await server.AuthorizeAsync(account.Id, scope: Scope);
+        var code = TokenServerHost.QueryValue(location, "code").ShouldNotBeNull();
+        var signedCode = Header(Inner(server, await StoredPayloadAsync(server, code)));
+        signedCode.Alg.ShouldBe(SecurityAlgorithms.RsaSha256);
+        signedCode.Kid.ShouldBe(RemoteKey.KeyId);
+
+        var tokens = await server.TokenAsync(new()
+        {
+            ["grant_type"] = "authorization_code",
+            ["code"] = code,
+            ["redirect_uri"] = TokenServerHost.BffRedirect,
+            ["code_verifier"] = verifier,
+            ["client_id"] = TokenServerHost.BffClient,
+            ["client_secret"] = TokenServerHost.BffSecret,
+        });
+        tokens.Status.ShouldBe(HttpStatusCode.OK, tokens.Body.ToString());
+        var refresh = Header(Inner(server, tokens.RefreshToken!));
+        refresh.Alg.ShouldBe(SecurityAlgorithms.RsaSha256);
+        refresh.Kid.ShouldBe(RemoteKey.KeyId);
+        (await server.RefreshAsync(tokens.RefreshToken!)).Status.ShouldBe(HttpStatusCode.OK);
+        remote.SyncSigns.ShouldBe(0, "remote signatures are awaited with the option off too");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Either_way_refresh_tokens_signed_by_either_key_are_accepted(bool localSigning)
+    {
+        var remote = new RemoteKey();
+        await using var server = await StartAsync(remote, new() { [LocalSigning] = localSigning ? "true" : "false" });
+        var account = await server.CreateAccountAsync();
+        var first = await server.SignInAsync(account.Id, scope: Scope);
+        var second = await server.SignInAsync(account.Id, scope: Scope);
+
+        // One of each kind, from the same genuine tokens: signed by the remote key, and by the local key.
+        var remoteSigned = Resign(server, first.RefreshToken!, new SigningCredentials(new RsaSecurityKey(remote.PrivateKey) { KeyId = RemoteKey.KeyId }, SecurityAlgorithms.RsaSha256));
+        var localSigned = Resign(server, second.RefreshToken!, new SigningCredentials(LocalKey(server), ServerTokenSigning.LocalAlgorithm));
+        Header(Inner(server, localSigned)).Kid.ShouldBe(LocalKey(server).KeyId);
+
+        (await server.RefreshAsync(remoteSigned)).Status.ShouldBe(HttpStatusCode.OK);
+        (await server.RefreshAsync(localSigned)).Status.ShouldBe(HttpStatusCode.OK, "switching local signing off refuses nothing issued");
+    }
+
+    [Fact]
     public async Task A_client_that_wants_no_identity_token_on_refresh_gets_none_but_still_one_at_sign_in()
     {
         var remote = new RemoteKey();
@@ -284,8 +334,15 @@ public sealed class TokenSigningTests
         remote.SyncSigns.ShouldBe(0);
     }
 
-    private static Task<TokenServerHost> StartAsync(RemoteKey remote, Dictionary<string, string?>? settings = null) =>
-        TokenServerHost.StartAsync(settings, configure: builder => builder.Services.AddSingleton<ITokenKeyProvider>(remote));
+    /// <summary>A server signing with <paramref name="remote"/>, local signing on unless the settings say otherwise.</summary>
+    private static Task<TokenServerHost> StartAsync(RemoteKey remote, Dictionary<string, string?>? settings = null)
+    {
+        settings = new Dictionary<string, string?>(settings ?? []);
+        settings.TryAdd(LocalSigning, "true");
+        return TokenServerHost.StartAsync(settings, configure: builder => builder.Services.AddSingleton<ITokenKeyProvider>(remote));
+    }
+
+    private const string LocalSigning = "JeffOps:TokenServer:LocalServerTokenSigning";
 
     private static SymmetricSecurityKey LocalKey(TokenServerHost server) =>
         server.Services.GetRequiredService<DatabaseKeyStore>().GetServerTokenSigningKeys()[0];

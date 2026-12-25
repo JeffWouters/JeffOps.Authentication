@@ -1,4 +1,6 @@
+using JeffOps.Authentication.Application;
 using JeffOps.Authentication.Infrastructure.Keys;
+using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using OpenIddict.Server;
@@ -7,13 +9,15 @@ using static OpenIddict.Abstractions.OpenIddictConstants;
 namespace JeffOps.Authentication.Infrastructure.Server;
 
 /// <summary>
-/// Which key signs which token (PERF-AUTHN-2). While another provider signs (Key Vault), the tokens only this server reads back
-/// (refresh tokens, authorization codes, device and user codes) are signed with a key of the database store
+/// Which key signs which token (PERF-AUTHN-2). While another provider signs (Key Vault) and
+/// <see cref="TokenServerOptions.LocalServerTokenSigning"/> is on, the tokens only this server reads back (refresh tokens,
+/// authorization codes, device and user codes) are signed with a key of the database store
 /// (<see cref="DatabaseKeyStore.GetServerTokenSigningKeys"/>) instead of one Key Vault call each; they are encrypted too, and
 /// each is bound to its row in the token table. Access tokens and ID tokens, which others validate, are pinned to the
 /// provider's published key. The local key is never published, never added to the server's signing credentials (so nothing
 /// else can pick it), and is accepted only for a token whose signed header names one of those four types. Tokens of those
-/// types signed with the provider's key before the change keep validating: both keys are accepted for them.
+/// types signed with the provider's key before the change keep validating: both keys are accepted for them, also while the
+/// option is off (so switching it off never refuses a token already issued).
 /// </summary>
 internal static class ServerTokenSigning
 {
@@ -44,7 +48,7 @@ internal static class ServerTokenSigning
     }
 
     /// <summary>Right after OpenIddict chose the credentials: the local key for server-only tokens, the published key for the rest.</summary>
-    internal sealed class PinSigningCredentials(DatabaseKeyStore store) : IOpenIddictServerHandler<OpenIddictServerEvents.GenerateTokenContext>
+    internal sealed class PinSigningCredentials(DatabaseKeyStore store, IOptionsMonitor<TokenServerOptions> options) : IOpenIddictServerHandler<OpenIddictServerEvents.GenerateTokenContext>
     {
         public static OpenIddictServerHandlerDescriptor Descriptor { get; } =
             OpenIddictServerHandlerDescriptor.CreateBuilder<OpenIddictServerEvents.GenerateTokenContext>()
@@ -58,8 +62,9 @@ internal static class ServerTokenSigning
             ArgumentNullException.ThrowIfNull(context);
             if (IsServerOnly(context.TokenType))
             {
-                // While the database signs everything, its signing key signs these too, as before.
-                if (!store.Signs && store.GetServerTokenSigningKeys() is [var local, ..])
+                // Off, or while the database signs everything: OpenIddict's own choice, as before (the provider's key or the
+                // database's signing key).
+                if (options.CurrentValue.LocalServerTokenSigning && !store.Signs && store.GetServerTokenSigningKeys() is [var local, ..])
                 {
                     context.SigningCredentials = new SigningCredentials(local, LocalAlgorithm);
                 }

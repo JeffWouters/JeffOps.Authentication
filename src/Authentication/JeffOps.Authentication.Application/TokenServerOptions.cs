@@ -80,6 +80,15 @@ public sealed class TokenServerOptions
     public bool RequireDpopNonce { get; set; }
 
     /// <summary>
+    /// Whether the tokens only this server reads back (refresh tokens, authorization codes, device and user codes) are signed
+    /// with a local key derived from the database's encryption key while another provider (Key Vault) signs, instead of one
+    /// remote signature each (PERF-AUTHN-2). Tokens signed that way are accepted whatever this says, so turning it off again is
+    /// the kill switch: nothing issued is refused. A build from before local signing can't validate them, so once it is on, a
+    /// rollback to such a build signs everyone out. Default: false.
+    /// </summary>
+    public bool LocalServerTokenSigning { get; set; }
+
+    /// <summary>
     /// How long tokens and authorizations that can no longer be used (expired, redeemed, revoked, or of an ended
     /// authorization) are kept before they are pruned. Never less than <see cref="LongestSessionLifetime"/>: a redeemed refresh token
     /// stays while it could be presented, so its reuse is still recognised. Valid tokens are never pruned. Default: 14 days.
