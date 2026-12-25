@@ -109,7 +109,7 @@ public sealed class BackchannelLogoutTests
     }
 
     [Fact]
-    public async Task A_refresh_token_used_again_after_the_session_ended_tells_nobody_again()
+    public async Task A_refresh_token_used_again_after_the_session_ended_still_tells_the_clients()
     {
         var clients = new Clients();
         await using var host = await StartAsync(clients, new() { [Bff] = "https://a.test/logout" });
@@ -119,7 +119,7 @@ public sealed class BackchannelLogoutTests
         var sid = new JsonWebToken(tokens.Body.GetProperty("id_token").GetString()!).GetClaim("sid").Value;
         (await host.RefreshAsync(refreshToken)).Status.ShouldBe(HttpStatusCode.OK);
 
-        // The session ended already (its clients were told then); a reuse afterwards sends nothing more.
+        // The session ended already, but its notice was lost (a restart, retries used up): a reuse afterwards tells them.
         await using (var scope = host.Services.CreateAsyncScope())
         {
             await scope.ServiceProvider.GetRequiredService<JeffOps.Authentication.Application.Abstractions.IEndedSessions>()
@@ -128,7 +128,28 @@ public sealed class BackchannelLogoutTests
 
         host.Time.Advance(TimeSpan.FromMinutes(1));
         (await host.RefreshAsync(refreshToken)).Error.ShouldBe("invalid_grant");
-        clients.Told.ShouldBeEmpty();
+        clients.Told.ShouldBe(["a.test"]);
+    }
+
+    [Fact]
+    public void Reuse_notices_go_out_once_a_minute_per_session_and_never_stay_silent_when_full()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var notices = new JeffOps.Authentication.Infrastructure.Server.ReuseNotices(time);
+
+        notices.TryClaim("s1").ShouldBeTrue();
+        notices.TryClaim("s1").ShouldBeFalse("within the minute");
+        notices.TryClaim("s2").ShouldBeTrue("another session");
+        time.Advance(TimeSpan.FromMinutes(1));
+        notices.TryClaim("s1").ShouldBeTrue("a minute later");
+
+        for (var i = 0; i < JeffOps.Authentication.Infrastructure.Server.ReuseNotices.MaxSessions; i++)
+        {
+            notices.TryClaim($"f{i}");
+        }
+
+        notices.TryClaim("s1").ShouldBeFalse("s1 is still recent");
+        notices.TryClaim("new").ShouldBeTrue("full: sent rather than suppressed");
     }
 
     private static Task<TokenServerHost> StartAsync(Clients clients, Dictionary<string, string?> settings) =>

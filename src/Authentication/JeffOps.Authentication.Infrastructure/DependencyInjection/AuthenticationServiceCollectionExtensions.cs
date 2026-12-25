@@ -283,6 +283,7 @@ public static class AuthenticationServiceCollectionExtensions
         services.TryAddSingleton<BackchannelLogoutSender>();
         services.AddHostedService(provider => provider.GetRequiredService<BackchannelLogoutSender>());
         services.TryAddScoped<RefreshTokenReuse>();
+        services.TryAddSingleton(provider => new ReuseNotices(provider.GetService<TimeProvider>() ?? TimeProvider.System));
         services.TryAddSingleton<Application.Federation.ILoginFormTargets, ConfiguredLoginFormTargets>();
         services.AddHttpClient(ExternalTokenValidator.HttpClientName);
         services.TryAddSingleton<Application.Features.Grants.WorkloadIdentity.IExternalTokenValidator, ExternalTokenValidator>();

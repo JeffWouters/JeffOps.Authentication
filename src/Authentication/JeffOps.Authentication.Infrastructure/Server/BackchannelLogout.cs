@@ -312,6 +312,7 @@ internal sealed class RefreshTokenReuse(
     IOpenIddictTokenManager tokens,
     IEndedSessions endedSessions,
     ISessionLogoutNotifier notifier,
+    ReuseNotices notices,
     ClaimNames names,
     IOptions<TokenServerOptions> options,
     TimeProvider time)
@@ -339,14 +340,72 @@ internal sealed class RefreshTokenReuse(
             return;
         }
 
-        // Already ended (signed out, or an earlier reuse): the clients were told then.
-        if (await endedSessions.IsEndedAsync(sessionId, cancellationToken).ConfigureAwait(false))
-        {
-            return;
-        }
-
         // Not the request's token: a client that gives up on the refused request mustn't leave the session half ended.
         await endedSessions.EndAsync(sessionId, accountId, time.GetUtcNow(), CancellationToken.None).ConfigureAwait(false);
-        await notifier.SessionEndedAsync(accountId, sessionId, CancellationToken.None).ConfigureAwait(false);
+
+        // Told again even when the session had already ended: the earlier notice may have been lost (a restart, retries
+        // used up). A repeated logout token is harmless to clients; at most one fan-out per session a minute.
+        if (notices.TryClaim(sessionId))
+        {
+            await notifier.SessionEndedAsync(accountId, sessionId, CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+}
+
+/// <summary>
+/// Which sessions' reuse notices went out in the last minute, so a burst of reuses of one session sends one fan-out. In
+/// memory and bounded: past <see cref="MaxSessions"/> recent sessions, a notice is sent rather than suppressed.
+/// </summary>
+internal sealed class ReuseNotices(TimeProvider time)
+{
+    internal const int MaxSessions = 10_000;
+
+    internal static readonly TimeSpan Interval = TimeSpan.FromMinutes(1);
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _sent = new(StringComparer.Ordinal);
+
+    /// <summary>Whether a notice for <paramref name="sessionId"/> may go out now; if so it counts as sent.</summary>
+    public bool TryClaim(string sessionId)
+    {
+        var now = time.GetUtcNow();
+        if (_sent.Count >= MaxSessions)
+        {
+            foreach (var entry in _sent)
+            {
+                if (now - entry.Value >= Interval)
+                {
+                    _sent.TryRemove(entry);
+                }
+            }
+        }
+
+        while (true)
+        {
+            if (_sent.TryGetValue(sessionId, out var last))
+            {
+                if (now - last < Interval)
+                {
+                    return false;
+                }
+
+                if (_sent.TryUpdate(sessionId, now, last))
+                {
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (_sent.Count >= MaxSessions)
+            {
+                // Full of recent sessions: tell the clients rather than stay silent.
+                return true;
+            }
+
+            if (_sent.TryAdd(sessionId, now))
+            {
+                return true;
+            }
+        }
     }
 }
