@@ -210,19 +210,45 @@ public sealed partial class DatabaseKeyStore(
     private static readonly byte[] ServerSigningInfo = "JeffOps.Authentication.ServerTokenSigning.v1"u8.ToArray();
 
     /// <summary>
-    /// The server-token signing key derived from encryption key <paramref name="keyId"/>: HKDF-SHA512 over its private key,
-    /// 512 bits, for HMAC-SHA512. Never leaves the process; its key id names the encryption key it comes from.
+    /// The server-token signing key derived from encryption key <paramref name="keyId"/>: HKDF-SHA512 over its private key's
+    /// canonical components (D, P and Q, each left-padded to a fixed length from the modulus), 512 bits, for HMAC-SHA512. Not over
+    /// an encoding such as PKCS#8, which may differ between platforms and imports of the same key. Never leaves the process; its
+    /// key id names the encryption key it comes from.
     /// </summary>
-    private static SymmetricSecurityKey ServerSigningKey(string keyId, RSA key)
+    internal static SymmetricSecurityKey ServerSigningKey(string keyId, RSA key)
     {
-        var material = key.ExportPkcs8PrivateKey();
+        var parameters = key.ExportParameters(includePrivateParameters: true);
+        var modulus = parameters.Modulus!.Length;
+        var half = (modulus + 1) / 2;
+        var material = new byte[modulus + (2 * half)];
         try
         {
+            Place(parameters.D!, material.AsSpan(0, modulus));
+            Place(parameters.P!, material.AsSpan(modulus, half));
+            Place(parameters.Q!, material.AsSpan(modulus + half, half));
             return new SymmetricSecurityKey(HKDF.DeriveKey(HashAlgorithmName.SHA512, material, 64, salt: [], info: ServerSigningInfo)) { KeyId = $"{keyId}.server" };
         }
         finally
         {
             CryptographicOperations.ZeroMemory(material);
+            CryptographicOperations.ZeroMemory(parameters.D);
+            CryptographicOperations.ZeroMemory(parameters.P);
+            CryptographicOperations.ZeroMemory(parameters.Q);
+            CryptographicOperations.ZeroMemory(parameters.DP);
+            CryptographicOperations.ZeroMemory(parameters.DQ);
+            CryptographicOperations.ZeroMemory(parameters.InverseQ);
+        }
+
+        // Big-endian, right-aligned in its fixed-length slot (leading zero bytes stripped by one export are restored here).
+        static void Place(byte[] value, Span<byte> slot)
+        {
+            var significant = value.AsSpan().TrimStart((byte)0);
+            if (significant.Length > slot.Length)
+            {
+                throw new CryptographicException("An RSA private key component is longer than its modulus allows.");
+            }
+
+            significant.CopyTo(slot[(slot.Length - significant.Length)..]);
         }
     }
 

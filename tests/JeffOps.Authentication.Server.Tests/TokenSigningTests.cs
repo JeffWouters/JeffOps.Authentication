@@ -203,6 +203,26 @@ public sealed class TokenSigningTests
         (await IntrospectAsync(server, tokens.RefreshToken!)).GetProperty("active").GetBoolean().ShouldBeTrue();
     }
 
+    [Fact]
+    public void The_local_key_depends_only_on_the_private_key_not_on_how_it_was_encoded_or_imported()
+    {
+        using var original = RSA.Create(2048);
+        var parameters = original.ExportParameters(includePrivateParameters: true);
+        using var imported = RSA.Create();
+        imported.ImportParameters(parameters);
+        using var fromPkcs8 = RSA.Create();
+        fromPkcs8.ImportPkcs8PrivateKey(original.ExportPkcs8PrivateKey(), out _);
+        using var other = RSA.Create(2048);
+
+        var derived = DatabaseKeyStore.ServerSigningKey("k1", original);
+
+        derived.KeyId.ShouldBe("k1.server");
+        derived.Key.Length.ShouldBe(64);
+        DatabaseKeyStore.ServerSigningKey("k1", imported).Key.ShouldBe(derived.Key, "the same parameters give the same key");
+        DatabaseKeyStore.ServerSigningKey("k1", fromPkcs8).Key.ShouldBe(derived.Key, "the encoding the key was stored in doesn't matter");
+        DatabaseKeyStore.ServerSigningKey("k1", other).Key.ShouldNotBe(derived.Key);
+    }
+
     private static Task<HttpResponseMessage> PostAsync(TokenServerHost server, string path, string token) =>
         server.Client.PostAsync(new Uri(path, UriKind.Relative), new FormUrlEncodedContent(new Dictionary<string, string>
         {
