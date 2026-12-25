@@ -122,6 +122,8 @@ public static class AuthenticationServiceCollectionExtensions
         services.TryAddSingleton<ITokenKeyProvider>(provider => provider.GetRequiredService<DatabaseKeyStore>());
         // Migrations and seeding first: hosted services start in order, and the background loops below need the schema.
         services.AddHostedService<AuthenticationStartup>();
+        // After the schema is ready: builds the server's credentials once, so too many signing keys fail the start.
+        services.AddHostedService<ServerCredentialsCheck>();
         services.AddHostedService<KeyRotationService>();
         services.AddHostedService<StoreMaintenance>();
         services.AddHostedService<InactiveAccountMaintenance>();

@@ -124,6 +124,8 @@ public sealed class KeyStoreTests
         await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
         store.GetRetiringSigningKeys().Select(key => key.KeyId).ShouldBe([left.KeyId]);
         credentials.CurrentValue.SigningCredentials.Select(credential => credential.Key.KeyId).ShouldBe(["fixed", left.KeyId], "the other provider signs; the old key only validates");
+        ((Microsoft.IdentityModel.Tokens.AsymmetricSecurityKey)credentials.CurrentValue.SigningCredentials[1].Key).PrivateKeyStatus
+            .ShouldBe(Microsoft.IdentityModel.Tokens.PrivateKeyStatus.DoesNotExist, "only its public half is handed to OpenIddict");
 
         // A later start keeps the first start's time.
         server.Time.Advance(settings.Overlap - TimeSpan.FromHours(1));
@@ -206,9 +208,15 @@ public sealed class KeyStoreTests
         await db.StoredKeys.Where(key => key.Id == id).ExecuteUpdateAsync(setters => setters.SetProperty(key => key.RetiredAt, at), TestContext.Current.CancellationToken);
     }
 
-    private sealed class FixedKeys : ITokenKeyProvider
+    [Fact]
+    public async Task More_than_sixteen_signing_keys_fail_startup() =>
+        (await Should.ThrowAsync<InvalidOperationException>(() => TokenServerHost.StartAsync(configure: builder =>
+            builder.Services.AddSingleton<ITokenKeyProvider>(new FixedKeys(17))))).Message.ShouldContain("at most 16");
+
+    private sealed class FixedKeys(int count = 1) : ITokenKeyProvider
     {
-        private readonly IReadOnlyList<SigningKey> _keys = [new("fixed", System.Security.Cryptography.RSA.Create(2048), DateTimeOffset.MinValue)];
+        private readonly IReadOnlyList<SigningKey> _keys =
+            [.. Enumerable.Range(0, count).Select(i => new SigningKey(i == 0 ? "fixed" : $"fixed-{i}", System.Security.Cryptography.RSA.Create(2048), DateTimeOffset.MinValue))];
 
         public event EventHandler? KeysChanged { add { } remove { } }
 

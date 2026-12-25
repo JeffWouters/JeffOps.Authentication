@@ -11,9 +11,17 @@ namespace JeffOps.Authentication.Infrastructure.Server;
 /// Puts the provider's keys into OpenIddict: every published signing key (JWKS), with the active signer first so it signs,
 /// and the database encryption keys. Re-runs whenever <see cref="ITokenKeyProvider.KeysChanged"/> fires (I4).
 /// </summary>
-internal sealed class ServerCredentialsSetup(ITokenKeyProvider signing, DatabaseKeyStore encryption, TimeProvider time)
+internal sealed partial class ServerCredentialsSetup(
+    ITokenKeyProvider signing,
+    DatabaseKeyStore encryption,
+    TimeProvider time,
+    Microsoft.Extensions.Hosting.IHostApplicationLifetime lifetime,
+    Microsoft.Extensions.Logging.ILogger<ServerCredentialsSetup> logger)
     : IConfigureOptions<OpenIddictServerOptions>
 {
+    /// <summary>The most signing credentials the server takes: each is tried when a token's key id is unknown, and published.</summary>
+    internal const int MaxSigningCredentials = 16;
+
     public void Configure(OpenIddictServerOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -30,10 +38,30 @@ internal sealed class ServerCredentialsSetup(ITokenKeyProvider signing, Database
         }
 
         // The database's former signing keys (another provider signs, or they are due to retire), after the signer, for
-        // validation only.
+        // validation only: their public half alone, so nothing can sign with them.
         foreach (var key in encryption.GetRetiringSigningKeys())
         {
-            options.SigningCredentials.Add(new SigningCredentials(new RsaSecurityKey(key.Key) { KeyId = key.KeyId }, SecurityAlgorithms.RsaSha256));
+            options.SigningCredentials.Add(new SigningCredentials(
+                new RsaSecurityKey(key.Key.ExportParameters(includePrivateParameters: false)) { KeyId = key.KeyId }, SecurityAlgorithms.RsaSha256));
+        }
+
+        if (options.SigningCredentials.Count > MaxSigningCredentials)
+        {
+            // At start a misconfiguration: refuse to start. Later (keys piled up while running) keep serving with the newest
+            // ones, the signer first, and say so.
+            if (!lifetime.ApplicationStarted.IsCancellationRequested)
+            {
+                throw new InvalidOperationException(
+                    $"{options.SigningCredentials.Count} signing keys are published; at most {MaxSigningCredentials} are allowed. Disable or retire old key versions.");
+            }
+
+            LogTooManyKeys(logger, options.SigningCredentials.Count, MaxSigningCredentials);
+            var kept = options.SigningCredentials.Take(MaxSigningCredentials).ToList();
+            options.SigningCredentials.Clear();
+            foreach (var credential in kept)
+            {
+                options.SigningCredentials.Add(credential);
+            }
         }
 
         foreach (var key in encryption.GetEncryptionKeys())
@@ -42,6 +70,22 @@ internal sealed class ServerCredentialsSetup(ITokenKeyProvider signing, Database
                 new RsaSecurityKey(key), SecurityAlgorithms.RsaOAEP, SecurityAlgorithms.Aes256CbcHmacSha512));
         }
     }
+
+    [Microsoft.Extensions.Logging.LoggerMessage(EventId = 8208, Level = Microsoft.Extensions.Logging.LogLevel.Error,
+        Message = "{Count} signing keys would be published; only the first {Max} are. Disable or retire old key versions.")]
+    private static partial void LogTooManyKeys(Microsoft.Extensions.Logging.ILogger logger, int count, int max);
+}
+
+/// <summary>Builds the server's credentials at start, so a key set <see cref="ServerCredentialsSetup"/> refuses fails the start.</summary>
+internal sealed class ServerCredentialsCheck(IOptionsMonitor<OpenIddictServerOptions> server) : Microsoft.Extensions.Hosting.IHostedService
+{
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        _ = server.CurrentValue;
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
 /// <summary>
