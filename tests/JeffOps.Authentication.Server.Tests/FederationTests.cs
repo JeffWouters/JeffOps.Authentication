@@ -381,8 +381,10 @@ public sealed class FederationTests
         (await scope.ServiceProvider.GetRequiredService<IEndedSessions>().IsEndedAsync(SessionOf(tokens), TestContext.Current.CancellationToken)).ShouldBeTrue();
     }
 
-    [Fact]
-    public async Task A_check_whose_ID_token_is_about_another_user_ends_the_session()
+    [Theory]
+    [InlineData("another")]
+    [InlineData("")]
+    public async Task A_check_whose_ID_token_is_about_another_user_or_unreadable_ends_the_session(string reported)
     {
         var subject = new ReportedRoles();
         await using var upstream = await StartUpstreamAsync();
@@ -399,7 +401,10 @@ public sealed class FederationTests
                             identity.RemoveClaim(claim);
                         }
 
-                        identity.AddClaim(new Claim("sub", other));
+                        if (other.Length > 0)
+                        {
+                            identity.AddClaim(new Claim("sub", other));
+                        }
                     }
 
                     return default;
@@ -414,8 +419,8 @@ public sealed class FederationTests
         var same = await downstream.RefreshAsync(tokens.RefreshToken!);
         same.AccessToken.ShouldNotBeNull(same.Body.ToString());
 
-        // The provider's new ID token names someone else: the session ends.
-        subject.Value = Guid.NewGuid().ToString();
+        // The provider's new ID token names someone else, or no one: the session ends.
+        subject.Value = reported.Length > 0 ? Guid.NewGuid().ToString() : string.Empty;
         Advance(TimeSpan.FromMinutes(16), upstream, downstream);
         var other = await downstream.RefreshAsync(same.RefreshToken!);
         other.Error.ShouldBe("invalid_grant", other.Body.ToString());

@@ -133,7 +133,7 @@ internal sealed partial class DatabaseProviderSessionChecks(
             }).ConfigureAwait(false);
 
             // A new ID token must be about the user this session signed in (sub, oid, tid: the login it is linked by). One
-            // about someone else is refused; one the mapper can't read leaves the last claims standing.
+            // about someone else, or one the mapper can't read, ends the session: it can't be shown to be the same user.
             var sameUser = false;
             if (result.IdentityTokenPrincipal is not null && result.Principal is { } refreshed)
             {
@@ -149,6 +149,11 @@ internal sealed partial class DatabaseProviderSessionChecks(
                     }
 
                     sameUser = true;
+                }
+                else
+                {
+                    LogUnmappable(logger, entry.Provider, mapped.Error.Code);
+                    return new ProviderSessionCheck(false);
                 }
             }
 
@@ -203,6 +208,9 @@ internal sealed partial class DatabaseProviderSessionChecks(
 
     [LoggerMessage(EventId = 8836, Level = LogLevel.Warning, Message = "Provider {Provider} answered a session check with an ID token about another user; the session ends.")]
     private static partial void LogOtherUser(ILogger logger, string provider);
+
+    [LoggerMessage(EventId = 8837, Level = LogLevel.Warning, Message = "Provider {Provider} answered a session check with an ID token that can't be mapped ({Error}); the session ends.")]
+    private static partial void LogUnmappable(ILogger logger, string provider, string error);
 
     [LoggerMessage(EventId = 8833, Level = LogLevel.Warning, Message = "A session's refresh token for provider {Provider} can no longer be read; the session ends.")]
     private static partial void LogUnreadable(ILogger logger, string provider, Exception exception);
