@@ -50,15 +50,6 @@ public sealed class StoredKey
     /// <summary>Whether the key is still in use at <paramref name="now"/>: not retired, or retiring later.</summary>
     public bool IsLive(DateTimeOffset now) => RetiredAt is not { } retired || retired > now;
 
-    /// <summary>A key due to retire later is needed again (the database signs again): it stays.</summary>
-    public void Resume(DateTimeOffset now)
-    {
-        if (RetiredAt is { } retired && retired > now)
-        {
-            RetiredAt = null;
-        }
-    }
-
     public string KeyId => Id.ToString("N");
 }
 

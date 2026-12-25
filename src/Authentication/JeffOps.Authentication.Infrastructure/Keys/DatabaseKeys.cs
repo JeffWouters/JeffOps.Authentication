@@ -81,8 +81,8 @@ public sealed partial class DatabaseKeyStore(
     public IReadOnlyList<SigningKey> GetSigningKeys() => Current().Signing;
 
     /// <summary>
-    /// While another provider signs: the database's former signing keys, published so tokens they signed still validate
-    /// until they retire. Empty while the database signs.
+    /// The database's signing keys that no longer sign (another provider signs, or they are due to retire), published so
+    /// tokens they signed still validate until they retire.
     /// </summary>
     public IReadOnlyList<SigningKey> GetRetiringSigningKeys() => Current().Retiring;
 
@@ -163,19 +163,12 @@ public sealed partial class DatabaseKeyStore(
             var (stored, signing, retiring, encryption) = KeyTransaction.Run(db, () =>
             {
                 // Retired keys are few (one a month at most): read them all and keep the live ones, those not retired or
-                // due to retire later.
+                // due to retire later. A key due to retire never signs again, also when the database signs again: a fresh
+                // signer is created and the old key only validates until it retires.
                 var keys = db.StoredKeys.ToList();
-                if (signs)
-                {
-                    foreach (var key in keys.Where(key => key.Use == KeyUse.Signing))
-                    {
-                        key.Resume(now);
-                    }
-                }
-
                 var stored = keys.Where(key => key.IsLive(now)).ToList();
-                var signing = signs ? LoadOrCreate(db, stored, KeyUse.Signing, now) : [];
-                var retiring = signs ? [] : Readable(stored, KeyUse.Signing, out _);
+                var signing = signs ? LoadOrCreate(db, [.. stored.Where(key => key.RetiredAt is null)], KeyUse.Signing, now) : [];
+                var retiring = Readable([.. stored.Where(key => !signs || key.RetiredAt is not null)], KeyUse.Signing, out _);
                 var encryption = LoadOrCreate(db, stored, KeyUse.Encryption, now);
                 db.SaveChanges();
                 return (stored, signing, retiring, encryption);

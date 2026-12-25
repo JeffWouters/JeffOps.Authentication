@@ -178,6 +178,34 @@ public sealed class KeyStoreTests
     private static string Encryptor(Microsoft.Extensions.Options.IOptionsMonitor<OpenIddict.Server.OpenIddictServerOptions> credentials) =>
         Modulus(((Microsoft.IdentityModel.Tokens.RsaSecurityKey)credentials.CurrentValue.EncryptionCredentials[0].Key).Rsa);
 
+    [Fact]
+    public async Task A_key_due_to_retire_never_signs_again_and_one_retired_in_the_past_is_gone()
+    {
+        await using var server = await TokenServerHost.StartAsync();
+        var store = server.Services.GetRequiredService<DatabaseKeyStore>();
+        var old = store.GetSigningKeys().ShouldHaveSingleItem().KeyId;
+
+        // Due to retire later (as after another provider signed): the database signs again with a fresh key.
+        await RetireAsync(server, old, server.Time.GetUtcNow().AddDays(1));
+        store.Reload();
+        store.GetSigningKeys().ShouldHaveSingleItem().KeyId.ShouldNotBe(old);
+        store.GetRetiringSigningKeys().Select(key => key.KeyId).ShouldBe([old], "it still validates what it signed");
+
+        // The compromise kill: retired in the past, it is neither used nor published.
+        await RetireAsync(server, old, server.Time.GetUtcNow().AddMinutes(-1));
+        store.Reload();
+        store.GetRetiringSigningKeys().ShouldBeEmpty();
+        store.GetSigningKeys().ShouldNotContain(key => key.KeyId == old);
+    }
+
+    private static async Task RetireAsync(TokenServerHost server, string keyId, DateTimeOffset at)
+    {
+        await using var scope = server.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
+        var id = Guid.ParseExact(keyId, "N");
+        await db.StoredKeys.Where(key => key.Id == id).ExecuteUpdateAsync(setters => setters.SetProperty(key => key.RetiredAt, at), TestContext.Current.CancellationToken);
+    }
+
     private sealed class FixedKeys : ITokenKeyProvider
     {
         private readonly IReadOnlyList<SigningKey> _keys = [new("fixed", System.Security.Cryptography.RSA.Create(2048), DateTimeOffset.MinValue)];

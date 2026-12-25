@@ -29,13 +29,11 @@ internal sealed class ServerCredentialsSetup(ITokenKeyProvider signing, Database
             options.SigningCredentials.Add(new SigningCredentials(new RsaSecurityKey(key.Key) { KeyId = key.KeyId }, SecurityAlgorithms.RsaSha256));
         }
 
-        // While another provider signs: the database's former signing keys, after the signer, for validation only.
-        if (!ReferenceEquals(signing, encryption))
+        // The database's former signing keys (another provider signs, or they are due to retire), after the signer, for
+        // validation only.
+        foreach (var key in encryption.GetRetiringSigningKeys())
         {
-            foreach (var key in encryption.GetRetiringSigningKeys())
-            {
-                options.SigningCredentials.Add(new SigningCredentials(new RsaSecurityKey(key.Key) { KeyId = key.KeyId }, SecurityAlgorithms.RsaSha256));
-            }
+            options.SigningCredentials.Add(new SigningCredentials(new RsaSecurityKey(key.Key) { KeyId = key.KeyId }, SecurityAlgorithms.RsaSha256));
         }
 
         foreach (var key in encryption.GetEncryptionKeys())
