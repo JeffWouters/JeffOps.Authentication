@@ -70,23 +70,21 @@ internal static class ProtocolRateLimits
                     return;
                 }
 
-                // A confidential client presenting credentials is counted once they are verified (below): naming it is not
-                // enough to use up its permits. Everything else that names a client (a public client, a confidential one at
-                // the authorize endpoint, or one without credentials) is counted per client and address, so callers elsewhere
-                // can't lock everyone out of a public client such as a browser app (D34).
-                if (IsConfidential(services, clientId) && PresentsCredentials(http, form))
+                // Every request naming a client counts per client and address, whatever credentials it carries, so callers
+                // elsewhere can't lock everyone out of a client such as a browser app, and nothing goes uncounted (D34).
+                if (!limiter.TryAcquire(options.ProtocolPerClient, RateLimitPartitions.For("protocol-client-address", clientId + "\n" + ClientAddressPartition.Key(http.HttpContext.Connection.RemoteIpAddress)), out wait))
+                {
+                    await TooManyAsync(response, wait, "protocol-client-address", options.ProtocolPerClient).ConfigureAwait(false);
+                    context.HandleRequest();
+                    return;
+                }
+
+                // A confidential client presenting credentials where OpenIddict authenticates clients also counts in its own
+                // bucket, once they are verified (below): naming it, or sending a header, doesn't use up its permits.
+                if (AuthenticatesClients(context.EndpointType) && IsConfidential(services, clientId) && PresentsCredentials(http, form))
                 {
                     context.Transaction.Properties[PendingClientProperty] = clientId;
-                    return;
                 }
-
-                if (limiter.TryAcquire(options.ProtocolPerClient, RateLimitPartitions.For("protocol-client-address", clientId + "\n" + ClientAddressPartition.Key(http.HttpContext.Connection.RemoteIpAddress)), out wait))
-                {
-                    return;
-                }
-
-                await TooManyAsync(response, wait, "protocol-client-address", options.ProtocolPerClient).ConfigureAwait(false);
-                context.HandleRequest();
             })
             // Once the endpoint is known, before anything reads the request.
             .SetOrder(OpenIddictServerHandlers.InferEndpointType.Descriptor.Order + 500)
@@ -100,9 +98,13 @@ internal static class ProtocolRateLimits
         server.AddEventHandler<OpenIddictServerEvents.ProcessAuthenticationContext>(handler => handler
             .UseInlineHandler(async context =>
             {
-                if (context.IsRejected
-                    || !context.Transaction.Properties.Remove(PendingClientProperty, out var pending) || pending is not string clientId
+                // Only on an endpoint that authenticates clients, and only with positive evidence that a secret or an
+                // assertion was verified: not rejected, and a secret was checked or an assertion validated.
+                if (!context.Transaction.Properties.Remove(PendingClientProperty, out var pending) || pending is not string clientId
+                    || context.IsRejected
+                    || !AuthenticatesClients(context.EndpointType)
                     || !string.Equals(context.ClientId, clientId, StringComparison.Ordinal)
+                    || (string.IsNullOrEmpty(context.ClientSecret) && context.ClientAssertionPrincipal is null)
                     || context.Transaction.GetHttpRequest() is not { } http)
                 {
                     return;
@@ -125,6 +127,11 @@ internal static class ProtocolRateLimits
     private const int Aborted = 0;
 
     private const string PendingClientProperty = ".jeffops_rate_limit_client";
+
+    /// <summary>The endpoints where OpenIddict authenticates the client (a secret or an assertion).</summary>
+    private static bool AuthenticatesClients(OpenIddictServerEndpointType endpoint) => endpoint is
+        OpenIddictServerEndpointType.Token or OpenIddictServerEndpointType.Introspection or OpenIddictServerEndpointType.Revocation
+        or OpenIddictServerEndpointType.PushedAuthorization or OpenIddictServerEndpointType.DeviceAuthorization;
 
     private static bool IsConfidential(IServiceProvider services, string clientId) =>
         Application.Federation.ClientProviders.Find(services.GetRequiredService<IOptions<Application.TokenServerOptions>>().Value, clientId)

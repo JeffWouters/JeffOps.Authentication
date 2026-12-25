@@ -11,14 +11,17 @@ public sealed class RateLimitTests
     [Fact]
     public async Task A_confidential_client_s_own_limit_counts_only_its_authenticated_requests()
     {
-        await using var host = await TokenServerHost.StartAsync(new() { ["JeffOps:RateLimiting:ProtocolPerClient:PermitLimit"] = "2" });
+        await using var host = await TokenServerHost.StartAsync(new() { ["JeffOps:RateLimiting:ProtocolPerClient:PermitLimit"] = "2" }, first: AddressFromHeader);
 
-        // Someone else naming the client with a wrong secret doesn't use up its permits (D34).
-        for (var i = 0; i < 3; i++)
+        // Someone else naming the client with a wrong secret uses up only their own address's permits, not the client's (D34).
+        for (var i = 0; i < 2; i++)
         {
-            (await host.TokenAsync(new() { ["grant_type"] = "client_credentials", ["client_id"] = TokenServerHost.ServiceClient, ["client_secret"] = "wrong" }))
-                .Error.ShouldBe("invalid_client");
+            (await SendFromAsync(host, "203.0.113.9", Token(new() { ["grant_type"] = "client_credentials", ["client_id"] = TokenServerHost.ServiceClient, ["client_secret"] = "wrong" })))
+                .ShouldNotBe(HttpStatusCode.TooManyRequests, $"request {i}");
         }
+
+        (await SendFromAsync(host, "203.0.113.9", Token(new() { ["grant_type"] = "client_credentials", ["client_id"] = TokenServerHost.ServiceClient, ["client_secret"] = "wrong" })))
+            .ShouldBe(HttpStatusCode.TooManyRequests);
 
         (await host.ClientCredentialsAsync()).Status.ShouldBe(HttpStatusCode.OK);
         (await host.ClientCredentialsAsync()).Status.ShouldBe(HttpStatusCode.OK);
@@ -46,15 +49,7 @@ public sealed class RateLimitTests
                 ["JeffOps:TokenServer:Clients:3:RedirectUris:0"] = "https://web.test/callback",
                 ["JeffOps:TokenServer:Clients:3:Scopes:0"] = "openid",
             },
-            first: app => app.Use((context, next) =>
-            {
-                if (context.Request.Headers.TryGetValue(AddressHeader, out var address))
-                {
-                    context.Connection.RemoteIpAddress = IPAddress.Parse(address.ToString());
-                }
-
-                return next(context);
-            }));
+            first: AddressFromHeader);
 
         for (var i = 0; i < 3_001; i++)
         {
@@ -64,23 +59,96 @@ public sealed class RateLimitTests
         (await RefreshFromAsync(host, "198.51.100.7")).ShouldBe(HttpStatusCode.BadRequest, "served: the refresh token is refused, not the caller");
     }
 
-    private const string AddressHeader = "X-Test-Address";
-
-    private static async Task<HttpStatusCode> RefreshFromAsync(TokenServerHost host, string address)
+    [Fact]
+    public async Task Authorize_requests_with_a_bogus_basic_header_are_limited_per_client_and_address()
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, "connect/token")
+        // OpenIddict doesn't authenticate clients at the authorize endpoint, so a Basic header there proves nothing: the
+        // requests count per client and address, never in the client's own bucket, and are never left uncounted.
+        await using var host = await TokenServerHost.StartAsync(new() { ["JeffOps:RateLimiting:ProtocolPerClient:PermitLimit"] = "2" }, first: AddressFromHeader);
+
+        for (var i = 0; i < 2; i++)
+        {
+            (await SendFromAsync(host, "203.0.113.9", BogusBasic(Authorize()))).ShouldNotBe(HttpStatusCode.TooManyRequests, $"request {i}");
+        }
+
+        (await SendFromAsync(host, "203.0.113.9", BogusBasic(Authorize()))).ShouldBe(HttpStatusCode.TooManyRequests);
+        (await SendFromAsync(host, "198.51.100.7", BogusBasic(Authorize()))).ShouldNotBe(HttpStatusCode.TooManyRequests, "another address has its own bucket");
+
+        // The real client, authenticated, is still served: its own bucket wasn't touched.
+        for (var i = 0; i < 2; i++)
+        {
+            var refreshed = await host.RefreshAsync("not-a-refresh-token");
+            refreshed.Status.ShouldBe(HttpStatusCode.BadRequest, $"request {i}");
+            refreshed.Error.ShouldBe("invalid_grant");
+        }
+    }
+
+    [Fact]
+    public async Task Credentials_on_an_endpoint_that_doesn_t_authenticate_clients_are_still_counted()
+    {
+        await using var host = await TokenServerHost.StartAsync(new() { ["JeffOps:RateLimiting:ProtocolPerClient:PermitLimit"] = "2" }, first: AddressFromHeader);
+
+        HttpRequestMessage UserInfo() => new(HttpMethod.Post, "connect/userinfo")
         {
             Content = new FormUrlEncodedContent(new Dictionary<string, string>
             {
-                ["grant_type"] = "refresh_token",
-                ["refresh_token"] = "not-a-refresh-token",
-                ["client_id"] = "web",
+                ["client_id"] = TokenServerHost.BffClient,
+                ["client_secret"] = TokenServerHost.BffSecret,
             }),
         };
-        request.Headers.Add(AddressHeader, address);
-        using var response = await host.Client.SendAsync(request, TestContext.Current.CancellationToken);
-        return response.StatusCode;
+
+        for (var i = 0; i < 2; i++)
+        {
+            (await SendFromAsync(host, "203.0.113.9", UserInfo())).ShouldNotBe(HttpStatusCode.TooManyRequests, $"request {i}");
+        }
+
+        (await SendFromAsync(host, "203.0.113.9", UserInfo())).ShouldBe(HttpStatusCode.TooManyRequests);
     }
+
+    private const string AddressHeader = "X-Test-Address";
+
+    /// <summary>Takes the caller's address from <see cref="AddressHeader"/>, so a test can call from several addresses.</summary>
+    private static void AddressFromHeader(WebApplication app) => app.Use((context, next) =>
+    {
+        if (context.Request.Headers.TryGetValue(AddressHeader, out var address))
+        {
+            context.Connection.RemoteIpAddress = IPAddress.Parse(address.ToString());
+        }
+
+        return next(context);
+    });
+
+    private static HttpRequestMessage Token(Dictionary<string, string> form) =>
+        new(HttpMethod.Post, "connect/token") { Content = new FormUrlEncodedContent(form) };
+
+    private static HttpRequestMessage Authorize() => new(
+        HttpMethod.Get,
+        $"connect/authorize?client_id={TokenServerHost.BffClient}&response_type=code&redirect_uri={Uri.EscapeDataString(TokenServerHost.BffRedirect)}&scope=openid&state=xyz");
+
+    private static HttpRequestMessage BogusBasic(HttpRequestMessage request)
+    {
+        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue(
+            "Basic", Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes($"{TokenServerHost.BffClient}:not-the-secret")));
+        return request;
+    }
+
+    private static async Task<HttpStatusCode> SendFromAsync(TokenServerHost host, string address, HttpRequestMessage request)
+    {
+        using (request)
+        {
+            request.Headers.Add(AddressHeader, address);
+            using var response = await host.Client.SendAsync(request, TestContext.Current.CancellationToken);
+            return response.StatusCode;
+        }
+    }
+
+    private static Task<HttpStatusCode> RefreshFromAsync(TokenServerHost host, string address) =>
+        SendFromAsync(host, address, Token(new()
+        {
+            ["grant_type"] = "refresh_token",
+            ["refresh_token"] = "not-a-refresh-token",
+            ["client_id"] = "web",
+        }));
 
     [Fact]
     public async Task Discovery_isn_t_limited_and_the_limits_can_be_turned_off()

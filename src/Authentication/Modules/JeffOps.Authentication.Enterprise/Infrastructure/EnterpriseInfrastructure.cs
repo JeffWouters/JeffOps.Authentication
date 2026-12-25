@@ -574,7 +574,7 @@ public static class EnterpriseServiceCollectionExtensions
     }
 }
 
-internal sealed class EnterpriseStartup(IServiceProvider services) : IHostedService
+internal sealed partial class EnterpriseStartup(IServiceProvider services, ILogger<EnterpriseStartup> logger) : IHostedService
 {
     public async Task StartAsync(CancellationToken cancellationToken)
     {
@@ -583,9 +583,57 @@ internal sealed class EnterpriseStartup(IServiceProvider services) : IHostedServ
         {
             await initializer.InitializeAsync(cancellationToken).ConfigureAwait(false);
         }
+
+        await WarnOfDataBehindSwitchedOffFeaturesAsync(scope.ServiceProvider, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A feature switched off (<see cref="JeffOps.Authentication.Application.TokenServerFeatures"/>) while tenants have set it up in
+    /// the database stops working for them: one Warning per such feature, with a count only (no tenant ids or names), so a
+    /// deployment that can't read its database still learns of it (D33). The feature stays off.
+    /// </summary>
+    private async Task WarnOfDataBehindSwitchedOffFeaturesAsync(IServiceProvider provider, CancellationToken cancellationToken)
+    {
+        var features = provider.GetRequiredService<IOptions<JeffOps.Authentication.Application.TokenServerOptions>>().Value.Features;
+        if (features is { Scim: true, TenantOidc: true, TenantSaml: true })
+        {
+            return;
+        }
+
+        try
+        {
+            var db = provider.GetRequiredService<EnterpriseDbContext>();
+            if (!features.Scim
+                && await db.ScimTokens.CountAsync(cancellationToken).ConfigureAwait(false) + await db.ScimUsers.CountAsync(cancellationToken).ConfigureAwait(false) is var scim and > 0)
+            {
+                LogFeatureOffWithData(logger, nameof(features.Scim), scim);
+            }
+
+            if (!features.TenantOidc && await db.OidcProviders.CountAsync(cancellationToken).ConfigureAwait(false) is var oidc and > 0)
+            {
+                LogFeatureOffWithData(logger, nameof(features.TenantOidc), oidc);
+            }
+
+            if (!features.TenantSaml && await db.IdentityProviders.CountAsync(cancellationToken).ConfigureAwait(false) is var saml and > 0)
+            {
+                LogFeatureOffWithData(logger, nameof(features.TenantSaml), saml);
+            }
+        }
+#pragma warning disable CA1031 // A check that can't count must not stop startup: it only informs.
+        catch (Exception exception) when (exception is not OperationCanceledException)
+#pragma warning restore CA1031
+        {
+            LogCheckFailed(logger, exception);
+        }
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    [LoggerMessage(EventId = 8903, Level = LogLevel.Warning, Message = "feature_off_with_data feature={Feature} rows={Rows}")]
+    private static partial void LogFeatureOffWithData(ILogger logger, string feature, int rows);
+
+    [LoggerMessage(EventId = 8904, Level = LogLevel.Warning, Message = "Counting the data of switched-off features failed.")]
+    private static partial void LogCheckFailed(ILogger logger, Exception exception);
 }
 
 /// <summary>Re-checks verified domains' DNS proof every hour, for the domains due (<see cref="EnterpriseOptions.DomainRecheckInterval"/>).</summary>

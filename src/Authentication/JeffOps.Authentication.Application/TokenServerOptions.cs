@@ -94,6 +94,9 @@ public sealed class TokenServerOptions
     /// </summary>
     public TimeSpan ShortLivedRetention { get; set; } = TimeSpan.FromMinutes(5);
 
+    /// <summary>Bounds on pushed authorization requests (PAR, D32).</summary>
+    public PushedAuthorizationOptions Par { get; } = new();
+
     /// <summary>Protocol features a deployment can switch off when none of its clients uses them. All on by default.</summary>
     public TokenServerFeatures Features { get; } = new();
 
@@ -113,6 +116,20 @@ public sealed class TokenServerOptions
     /// </summary>
     public string ExtensionGrantType(string name) =>
         name.StartsWith("urn:", StringComparison.Ordinal) ? name : $"{ExtensionGrantNamespace}:{name}";
+}
+
+/// <summary>
+/// Bounds on what a pushed authorization request may store (D32), bound from <c>JeffOps:TokenServer:Par</c>. A larger request
+/// is refused with <c>invalid_request</c> before anything is stored. OpenIddict-based clients (the BFF among them) send a sealed
+/// state token of about 2 KB as <c>state</c>: such a client can push only with <see cref="MaxStateLength"/> raised to about 2048.
+/// </summary>
+public sealed class PushedAuthorizationOptions
+{
+    /// <summary>The longest <c>state</c>, in characters: 64 to 4096. Default: 512.</summary>
+    public int MaxStateLength { get; set; } = 512;
+
+    /// <summary>The most a request's parameters (names and values) may add up to, in UTF-8 bytes: 1024 to 65536. Default: 8192.</summary>
+    public int MaxParametersBytes { get; set; } = 8 * 1024;
 }
 
 /// <summary>

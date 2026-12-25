@@ -317,6 +317,33 @@ public sealed class TenantOidcProviderTests : IAsyncDisposable
         (await LogoutAsync(provider, valid)).StatusCode.ShouldBe(HttpStatusCode.BadRequest, "a logout token works once");
     }
 
+    [Fact]
+    public async Task Stored_providers_behind_a_switched_off_module_are_reported_once_at_startup()
+    {
+        // No data: switched off, nothing to report.
+        await StartAsync(tenantOidc: false);
+        _logs.Messages.ShouldNotContain(message => message.StartsWith("feature_off_with_data", StringComparison.Ordinal));
+        await _host.DisposeAsync();
+        _host = null!;
+
+        // A provider stored, the module switched off: one warning with the count, no tenant named.
+        _logs.Entries.Clear();
+        await StartAsync(tenantOidc: false, seed: services => services.AddScoped<IEnterpriseDatabaseInitializer, StoreProvider>());
+        _logs.Messages.Where(message => message.StartsWith("feature_off_with_data", StringComparison.Ordinal))
+            .ShouldHaveSingleItem().ShouldBe("feature_off_with_data feature=TenantOidc rows=1");
+        _logs.Messages.ShouldNotContain(message => message.Contains(Contoso.ToString(), StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Stores a provider of Contoso's directly, as a database a module was switched off on would hold.</summary>
+    private sealed class StoreProvider(EnterpriseDbContext db) : IEnterpriseDatabaseInitializer
+    {
+        public async Task InitializeAsync(CancellationToken cancellationToken)
+        {
+            db.OidcProviders.Add(JeffOps.Authentication.Enterprise.Domain.TenantOidcIdentityProvider.Create(Contoso, DateTimeOffset.UtcNow));
+            await db.SaveChangesAsync(cancellationToken);
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         _idp.Dispose();
@@ -330,16 +357,21 @@ public sealed class TenantOidcProviderTests : IAsyncDisposable
 
     // ---- Helpers -------------------------------------------------------------------------------------------------------
 
-    private async Task StartAsync()
+    private async Task StartAsync(bool tenantOidc = true, Action<IServiceCollection>? seed = null)
     {
         _host = await TokenServerHost.StartAsync(
-            new() { ["JeffOps:TokenServer:Federation:OpenRegistration"] = "false" },
+            new()
+            {
+                ["JeffOps:TokenServer:Federation:OpenRegistration"] = "false",
+                ["JeffOps:TokenServer:Features:TenantOidc"] = tenantOidc ? "true" : "false",
+            },
             configure: builder =>
             {
                 builder.Services.AddSingleton(_dns);
                 builder.Services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(_logs);
                 var authentication = new AuthenticationBuilder(builder.Services, builder.Configuration);
                 authentication.AddEnterprise().UseDnsResolver<FakeDns.Scoped>().UseTestDatabase(_database);
+                seed?.Invoke(builder.Services);
                 authentication.AddOidcTenantProviders();
                 builder.Services.AddHttpClient(TenantOidcEndpoints.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => _idp);
                 builder.Services.AddAuthorizationBuilder()

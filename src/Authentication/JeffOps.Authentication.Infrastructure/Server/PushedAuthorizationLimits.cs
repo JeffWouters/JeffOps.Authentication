@@ -1,5 +1,8 @@
 using System.Text;
+using JeffOps.Authentication.Application;
+using Microsoft.AspNetCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 using OpenIddict.Server;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 
@@ -8,18 +11,12 @@ namespace JeffOps.Authentication.Infrastructure.Server;
 /// <summary>
 /// Bounds on what a pushed authorization request (RFC 9126) may store (docs/DESIGN.md D32). Its parameters are kept in the
 /// token store until the request is used or expires, and whoever names a client that may push can push: so the parameters
-/// together are at most <see cref="MaxParametersBytes"/>, <c>state</c> at most <see cref="MaxStateLength"/> characters, and the
+/// together and <c>state</c> are bounded (<see cref="PushedAuthorizationOptions"/>, 8 KB and 512 characters by default), and the
 /// stored request lives <see cref="RequestTokenLifetime"/>. Larger requests are refused with <c>invalid_request</c> before
 /// anything is stored.
 /// </summary>
 internal static class PushedAuthorizationLimits
 {
-    /// <summary>The most a pushed request's parameters may add up to, names and values, in UTF-8 bytes.</summary>
-    public const int MaxParametersBytes = 8 * 1024;
-
-    /// <summary>The longest <c>state</c> a pushed request may carry.</summary>
-    public const int MaxStateLength = 512;
-
     /// <summary>How long a pushed request can be used (its <c>request_uri</c>'s <c>expires_in</c>).</summary>
     public static readonly TimeSpan RequestTokenLifetime = TimeSpan.FromSeconds(90);
 
@@ -27,9 +24,12 @@ internal static class PushedAuthorizationLimits
         server.AddEventHandler<OpenIddictServerEvents.ValidatePushedAuthorizationRequestContext>(handler => handler
             .UseInlineHandler(context =>
             {
-                if (context.Request.State is { Length: > MaxStateLength })
+                var limits = context.Transaction.GetHttpRequest()?.HttpContext.RequestServices
+                    .GetRequiredService<IOptions<TokenServerOptions>>().Value.Par ?? new PushedAuthorizationOptions();
+
+                if (context.Request.State is { } state && state.Length > limits.MaxStateLength)
                 {
-                    context.Reject(Errors.InvalidRequest, $"The state parameter can't be longer than {MaxStateLength} characters.");
+                    context.Reject(Errors.InvalidRequest, $"The state parameter can't be longer than {limits.MaxStateLength} characters.");
                     return default;
                 }
 
@@ -37,9 +37,9 @@ internal static class PushedAuthorizationLimits
                 foreach (var (name, value) in context.Request.GetParameters())
                 {
                     size += Encoding.UTF8.GetByteCount(name) + SizeOf(value);
-                    if (size > MaxParametersBytes)
+                    if (size > limits.MaxParametersBytes)
                     {
-                        context.Reject(Errors.InvalidRequest, $"The request's parameters can't add up to more than {MaxParametersBytes} bytes.");
+                        context.Reject(Errors.InvalidRequest, $"The request's parameters can't add up to more than {limits.MaxParametersBytes} bytes.");
                         return default;
                     }
                 }

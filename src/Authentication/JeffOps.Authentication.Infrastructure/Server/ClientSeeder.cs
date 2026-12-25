@@ -1,6 +1,8 @@
 using JeffOps.Authentication.Application;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OpenIddict.Abstractions;
 using static OpenIddict.Abstractions.OpenIddictConstants;
@@ -12,8 +14,42 @@ namespace JeffOps.Authentication.Infrastructure.Server;
 /// (docs/DESIGN.md §7.7). Clients follow configuration exactly: a grant removed from configuration is removed from the
 /// client, and a client removed from configuration is deleted, with its authorizations and tokens.
 /// </summary>
-internal sealed class AuthenticationStartup(IServiceProvider services, IOptions<TokenServerOptions> options, IHostEnvironment environment) : IHostedService
+internal sealed partial class AuthenticationStartup(IServiceProvider services, IOptions<TokenServerOptions> options, IHostEnvironment environment, ILogger<AuthenticationStartup> logger) : IHostedService
 {
+    /// <summary>
+    /// Personal access tokens switched off while some are stored: they stop working. One Warning with the count (D33). The
+    /// other switched-off grants have no stored data: clients come from configuration, and one with a switched-off grant
+    /// fails startup.
+    /// </summary>
+    private async Task WarnOfStoredPatsAsync(IServiceProvider provider, CancellationToken cancellationToken)
+    {
+        if (options.Value.Features.PersonalAccessTokens)
+        {
+            return;
+        }
+
+        try
+        {
+            var count = await provider.GetRequiredService<Persistence.AuthenticationDbContext>().PersonalAccessTokens.CountAsync(cancellationToken).ConfigureAwait(false);
+            if (count > 0)
+            {
+                LogFeatureOffWithData(logger, nameof(TokenServerFeatures.PersonalAccessTokens), count);
+            }
+        }
+#pragma warning disable CA1031 // A check that can't count must not stop startup: it only informs.
+        catch (Exception exception) when (exception is not OperationCanceledException)
+#pragma warning restore CA1031
+        {
+            LogCheckFailed(logger, exception);
+        }
+    }
+
+    [LoggerMessage(EventId = 8806, Level = LogLevel.Warning, Message = "feature_off_with_data feature={Feature} rows={Rows}")]
+    private static partial void LogFeatureOffWithData(ILogger logger, string feature, int rows);
+
+    [LoggerMessage(EventId = 8807, Level = LogLevel.Warning, Message = "Counting the data of switched-off features failed.")]
+    private static partial void LogCheckFailed(ILogger logger, Exception exception);
+
     private const int MinimumSecretLength = 32;
 
     /// <summary>Words that mark a secret copied from a sample or development configuration (such as the reference host's).</summary>
@@ -36,6 +72,7 @@ internal sealed class AuthenticationStartup(IServiceProvider services, IOptions<
         }
 
         await RemoveUnconfiguredClientsAsync(applications, cancellationToken).ConfigureAwait(false);
+        await WarnOfStoredPatsAsync(scope.ServiceProvider, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

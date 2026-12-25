@@ -330,6 +330,16 @@ public static class AuthenticationServiceCollectionExtensions
                 failures.Add("ShortLivedRetention must be between zero and 1 hour.");
             }
 
+            if (options.Par.MaxStateLength is < 64 or > 4096)
+            {
+                failures.Add("Par:MaxStateLength must be between 64 and 4096.");
+            }
+
+            if (options.Par.MaxParametersBytes is < 1024 or > 65536)
+            {
+                failures.Add("Par:MaxParametersBytes must be between 1024 and 65536.");
+            }
+
             // A grant switched off (Features) can't be one a client relies on: the client would fail at every request.
             var switchedOff = new (bool On, string GrantType, string Feature)[]
             {

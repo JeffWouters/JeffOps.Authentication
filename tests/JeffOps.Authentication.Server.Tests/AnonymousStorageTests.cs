@@ -154,6 +154,40 @@ public sealed class AnonymousStorageTests
     }
 
     [Fact]
+    public async Task The_pushed_request_caps_are_settings()
+    {
+        // About 2 KB: what an OpenIddict-based client sends as its state.
+        await using var host = await StartAsync(new()
+        {
+            ["JeffOps:TokenServer:Par:MaxStateLength"] = "2048",
+            ["JeffOps:TokenServer:Par:MaxParametersBytes"] = "4096",
+        });
+        var ct = TestContext.Current.CancellationToken;
+
+        using var longState = await host.Client.PostAsync(new Uri("connect/par", UriKind.Relative), PushedRequest(state: new string('s', 2048)), ct);
+        longState.StatusCode.ShouldBe(HttpStatusCode.Created);
+
+        using var tooLong = await host.Client.PostAsync(new Uri("connect/par", UriKind.Relative), PushedRequest(state: new string('s', 2049)), ct);
+        tooLong.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        using var manyParameters = await host.Client.PostAsync(new Uri("connect/par", UriKind.Relative), PushedRequest(extra: new string('x', 4 * 1024)), ct);
+        manyParameters.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+    }
+
+    [Theory]
+    [InlineData("MaxStateLength", "63")]
+    [InlineData("MaxStateLength", "4097")]
+    [InlineData("MaxParametersBytes", "1023")]
+    [InlineData("MaxParametersBytes", "65537")]
+    public async Task The_pushed_request_caps_are_bounded(string setting, string value)
+    {
+        var failure = await Should.ThrowAsync<Microsoft.Extensions.Options.OptionsValidationException>(() =>
+            StartAsync(new() { [$"JeffOps:TokenServer:Par:{setting}"] = value }));
+
+        failure.Message.ShouldContain($"Par:{setting}");
+    }
+
+    [Fact]
     public async Task The_short_lived_retention_is_at_most_an_hour()
     {
         var failure = await Should.ThrowAsync<Microsoft.Extensions.Options.OptionsValidationException>(() =>

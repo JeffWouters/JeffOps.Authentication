@@ -11,15 +11,18 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 - **Anonymous store growth** (D32). Pushed authorization requests, device and user codes, the OpenIddict client's state
   tokens (a sign-in at an upstream provider) and authorization codes are deleted every minute once expired longer than
   `TokenServer:ShortLivedRetention` (default 5 minutes, at most 1 hour) instead of after `PruneAfter` (14 days); refresh
-  and access tokens keep `PruneAfter`. A pushed request lives 90 seconds (was 1 hour), its parameters may add up to 8 KB
-  and its `state` to 512 characters (`invalid_request` above that). `signin/{provider}`, `account/login/discover` and
+  and access tokens keep `PruneAfter`. A pushed request lives 90 seconds (was 1 hour), its parameters may add up to
+  `TokenServer:Par:MaxParametersBytes` (default 8,192, 1,024–65,536) and its `state` to `TokenServer:Par:MaxStateLength`
+  characters (default 512, 64–4,096; OpenIddict-based clients need about 2,048) (`invalid_request` above that). `signin/{provider}`, `account/login/discover` and
   `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256 with 400.
 - **PAR is opt-in per client** (`ClientDefinition.AllowPushedAuthorization`; `RequirePushedAuthorization` implies it).
   **Breaking:** a code-flow client no longer gets the PAR permission by default, and while no client may push,
   `connect/par` isn't served or advertised.
-- **Per-client protocol limits** (D34): the per-client bucket counts only requests of a confidential client whose
-  credentials were verified; every other request naming a client counts per client and caller address, so callers
-  naming a public client can't lock out its users. 429 answers are logged once per window and limit (event 8805,
+- **Per-client protocol limits** (D34): every request naming a client counts per client and caller address, whatever
+  credentials it carries, so callers naming a public client can't lock out its users. A confidential client's own bucket
+  counts in addition only at the endpoints where OpenIddict authenticates clients (token, introspection, revocation,
+  PAR, device authorization), and only once a secret was checked or an assertion validated: a forged Basic header
+  elsewhere neither skips counting nor uses up the real client's permits. 429 answers are logged once per window and limit (event 8805,
   `rate_limit_refused`), not per request.
 
 ### Added
@@ -27,6 +30,8 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 - **Feature switches** (`TokenServer:Features`, D33, all on by default): `Introspection`, `ClientCredentials`, `JwtBearer`,
   `PersonalAccessTokens`, `Scim`, `TenantOidc`, `TenantSaml`. Off, the endpoint isn't served or advertised, the grant is
   unsupported, the module maps no routes; a client configured with a grant that is off stops the server at startup.
+  Data stored for a module that is off is reported at startup, one Warning per module with a row count and no tenant
+  (`feature_off_with_data feature=Scim rows=N`; events 8806 and 8903).
 
 ### Added
 
