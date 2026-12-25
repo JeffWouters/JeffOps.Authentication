@@ -247,6 +247,20 @@ namespace JeffOps.Authentication.Persistence.SqlServer.Migrations
                     b.ToTable("ExternalSessions", "auth");
                 });
 
+            modelBuilder.Entity("JeffOps.Authentication.Infrastructure.Server.MaintenanceLease", b =>
+                {
+                    b.Property<string>("Name")
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
+                    b.Property<long>("RanAtUnixMs")
+                        .HasColumnType("bigint");
+
+                    b.HasKey("Name");
+
+                    b.ToTable("MaintenanceLeases", "auth");
+                });
+
             modelBuilder.Entity("JeffOps.Authentication.Infrastructure.Server.ProviderSessionEntry", b =>
                 {
                     b.Property<string>("SessionId")
@@ -397,6 +411,10 @@ namespace JeffOps.Authentication.Persistence.SqlServer.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("CreationDate");
+
+                    b.HasIndex("Subject");
+
                     b.HasIndex("ApplicationId", "Status", "Subject", "Type");
 
                     b.ToTable("OpenIddictAuthorizations", "auth");
@@ -496,9 +514,13 @@ namespace JeffOps.Authentication.Persistence.SqlServer.Migrations
 
                     b.HasIndex("AuthorizationId");
 
+                    b.HasIndex("CreationDate");
+
                     b.HasIndex("ReferenceId")
                         .IsUnique()
                         .HasFilter("[ReferenceId] IS NOT NULL");
+
+                    b.HasIndex("Subject");
 
                     b.HasIndex("Type", "ExpirationDate");
 

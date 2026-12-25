@@ -12,6 +12,61 @@ namespace JeffOps.Authentication.Server.Tests;
 public sealed class StoreMaintenanceTests
 {
     [Fact]
+    public async Task Of_instances_asking_together_exactly_one_runs_a_pass_and_none_again_within_the_interval()
+    {
+        await using var server = await TokenServerHost.StartAsync();
+        var instances = Enumerable.Range(0, 6).Select(_ => ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services)).ToList();
+        var interval = StoreMaintenance.SweepInterval;
+        var ct = TestContext.Current.CancellationToken;
+
+        async Task<int> ClaimsAsync() => (await Task.WhenAll(instances.Select(instance => Task.Run(() => instance.TryClaimAsync("test-pass", interval, ct), ct)))).Count(claimed => claimed);
+
+        (await ClaimsAsync()).ShouldBe(1, "the first pass ever: one instance inserts the lease");
+        server.Time.Advance(interval / 2);
+        (await ClaimsAsync()).ShouldBe(0, "it ran within the interval");
+        server.Time.Advance(interval / 2);
+        (await ClaimsAsync()).ShouldBe(1, "due again: one instance");
+        (await ClaimsAsync()).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task A_wake_up_runs_the_sweep_and_the_prune_only_on_the_instance_that_claims_them()
+    {
+        await using var server = await TokenServerHost.StartAsync();
+        var ct = TestContext.Current.CancellationToken;
+        var first = ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services);
+        var second = ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services);
+        await first.RunOnceAsync(ct);
+        await AddExpiredReplayEntryAsync(server);
+
+        await second.RunOnceAsync(ct);
+        (await ReplayEntriesAsync(server)).ShouldBe(1, "the other instance swept moments ago: this one skips");
+
+        server.Time.Advance(StoreMaintenance.SweepInterval);
+        await second.RunOnceAsync(ct);
+        (await ReplayEntriesAsync(server)).ShouldBe(0, "due again: this instance claims and sweeps");
+
+        await using var scope = server.Services.CreateAsyncScope();
+        (await scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>().MaintenanceLeases.Select(lease => lease.Name).ToListAsync(ct))
+            .ShouldBe([StoreMaintenance.SweepLease, StoreMaintenance.PruneLease], ignoreOrder: true);
+    }
+
+    private static async Task AddExpiredReplayEntryAsync(TokenServerHost server)
+    {
+        await using var scope = server.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
+        db.ReplayEntries.Add(new ReplayEntry("lease-test", server.Time.GetUtcNow().AddSeconds(-1).ToUnixTimeMilliseconds()));
+        await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+    }
+
+    private static async Task<int> ReplayEntriesAsync(TokenServerHost server)
+    {
+        await using var scope = server.Services.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>().ReplayEntries
+            .CountAsync(entry => entry.Key == "lease-test", TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
     public async Task Spent_tokens_are_pruned_once_older_than_the_retention()
     {
         await using var server = await TokenServerHost.StartAsync();

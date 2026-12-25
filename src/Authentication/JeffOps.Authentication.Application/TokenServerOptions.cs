@@ -89,7 +89,7 @@ public sealed class TokenServerOptions
     /// <summary>
     /// How long the store keeps the short-lived entries anyone can make it write (pushed authorization requests, device and
     /// user codes, the state of a sign-in at an upstream provider) and authorization codes once they have expired. They are
-    /// deleted every minute, on this horizon rather than <see cref="PruneAfter"/>: nothing reads them after expiry, and no
+    /// deleted every five minutes, on this horizon rather than <see cref="PruneAfter"/>: nothing reads them after expiry, and no
     /// reuse check needs them (a code is single-use and lives minutes). At most 1 hour. Default: 5 minutes.
     /// </summary>
     public TimeSpan ShortLivedRetention { get; set; } = TimeSpan.FromMinutes(5);
@@ -101,9 +101,9 @@ public sealed class TokenServerOptions
     public TokenServerFeatures Features { get; } = new();
 
     /// <summary>
-    /// How often each instance prunes spent tokens and authorizations, starting within a minute of startup (at a random
-    /// moment, so instances don't prune together). Zero disables it, for hosts that prune them themselves; expired replay
-    /// entries and sessions are still deleted every minute. Default: 1 hour.
+    /// How often spent tokens and authorizations are pruned: one instance a time, the first to claim the pass, starting within
+    /// five minutes of startup. Zero disables it, for hosts that prune them themselves; expired replay entries and sessions
+    /// are still deleted every five minutes. Default: 1 hour.
     /// </summary>
     public TimeSpan PruneInterval { get; set; } = TimeSpan.FromHours(1);
 

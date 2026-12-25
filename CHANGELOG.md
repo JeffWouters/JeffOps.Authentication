@@ -16,6 +16,11 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
   (`ITokenKeyProvider.LoadAsync`, default no-op). No ID token on a refresh that narrows the scope without `openid`, nor for
   a client with `ClientDefinition.IdentityTokenOnRefresh` off (default on). A rollback to a version before this change
   can't read the locally signed refresh tokens: their users sign in again.
+- **Store maintenance on one instance** (PERF-AUTHN-11, PERF-AUTHN-5). The sweep runs every five minutes (plus up to 30 s
+  at random) instead of every minute, and each sweep and prune pass runs on one instance only: the first to claim its row
+  in the new `MaintenanceLeases` table for the interval. The batched deletes are ordered (no more EF warning 10102). New
+  indexes on the token and authorization tables' `CreationDate` (the prune) and `Subject` (finding a subject's clients),
+  built online where the edition can. SQL Server migration `StoreMaintenanceLeases`.
 
 ### Security
 
