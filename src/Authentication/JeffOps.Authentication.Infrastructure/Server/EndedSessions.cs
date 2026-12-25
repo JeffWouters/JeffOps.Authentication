@@ -41,6 +41,9 @@ internal sealed class DatabaseEndedSessions(AuthenticationDbContext db) : IEnded
     public async Task EndAsync(string sessionId, Guid accountId, DateTimeOffset now, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(sessionId);
+
+        // The provider's refresh token kept for the session goes at once, not at the next maintenance pass (AUTHN-6).
+        await db.ProviderSessions.Where(entry => entry.SessionId == sessionId).ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
         if (await db.EndedSessions.AnyAsync(session => session.SessionId == sessionId, cancellationToken).ConfigureAwait(false))
         {
             return;

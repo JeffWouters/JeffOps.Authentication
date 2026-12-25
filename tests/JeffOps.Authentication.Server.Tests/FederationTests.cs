@@ -381,6 +381,24 @@ public sealed class FederationTests
     }
 
     [Fact]
+    public async Task Signing_out_deletes_the_provider_s_refresh_token_at_once()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream, configureProvider: provider => provider.SessionCheckInterval = TimeSpan.FromMinutes(15));
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        var tokens = await SignInForTokensAsync(downstream, upstream, upstreamAccount.Id);
+        var session = SessionOf(tokens);
+        await using var scope = downstream.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
+        (await db.ProviderSessions.CountAsync(entry => entry.SessionId == session, TestContext.Current.CancellationToken)).ShouldBe(1);
+        var accountId = await db.ProviderSessions.Where(entry => entry.SessionId == session).Select(entry => entry.AccountId).SingleAsync(TestContext.Current.CancellationToken);
+
+        await scope.ServiceProvider.GetRequiredService<IEndedSessions>().EndAsync(session, accountId, downstream.Time.GetUtcNow(), TestContext.Current.CancellationToken);
+
+        (await db.ProviderSessions.CountAsync(entry => entry.SessionId == session, TestContext.Current.CancellationToken)).ShouldBe(0);
+    }
+
+    [Fact]
     public async Task A_provider_that_accepts_the_session_or_can_t_be_reached_keeps_it()
     {
         await using var upstream = await StartUpstreamAsync();

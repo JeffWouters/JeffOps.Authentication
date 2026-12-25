@@ -20,6 +20,8 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
   `signin/{provider}`, `account/login/discover` and
   `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256: 400, or at `connect/authorize`
   an `invalid_request` error for the client.
+- **Provider refresh tokens go at sign-out** (AUTHN-6): signing out of a session deletes the provider's refresh token
+  kept for it at once, not at the next maintenance pass. It is kept for the longest client session lifetime.
 - **Upstream roles and groups follow the provider** (AUTHN-5): at each session check the provider's new ID token gives
   the latest values of the claims clients take from it (`UpstreamClaims`) that the provider puts in every ID token
   (`ExternalProviderInfo.IdentityTokenClaims`; Entra: `wids`, `groups`, `roles`, `acct`; OIDC providers:
