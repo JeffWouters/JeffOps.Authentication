@@ -400,6 +400,40 @@ public sealed class FederationTests
     }
 
     [Fact]
+    public async Task A_sign_out_whose_second_write_fails_is_still_recorded_and_keeps_the_provider_check()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream, configureProvider: provider => provider.SessionCheckInterval = TimeSpan.FromMinutes(15));
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        var tokens = await SignInForTokensAsync(downstream, upstream, upstreamAccount.Id);
+        var session = SessionOf(tokens);
+        await using var optionsScope = downstream.Services.CreateAsyncScope();
+        var options = optionsScope.ServiceProvider.GetRequiredService<DbContextOptions<AuthenticationDbContext>>();
+        await using var failing = new AuthenticationDbContext(new DbContextOptionsBuilder<AuthenticationDbContext>(options).AddInterceptors(new FailingProviderSessionDelete()).Options);
+        var accountId = await failing.ProviderSessions.Where(entry => entry.SessionId == session).Select(entry => entry.AccountId).SingleAsync(TestContext.Current.CancellationToken);
+
+        // The provider's row can't be deleted (a transient error, the process stopping): the session is ended regardless.
+        await Should.ThrowAsync<InvalidOperationException>(() =>
+            new JeffOps.Authentication.Infrastructure.Server.DatabaseEndedSessions(failing).EndAsync(session, accountId, downstream.Time.GetUtcNow(), TestContext.Current.CancellationToken));
+
+        await using var scope = downstream.Services.CreateAsyncScope();
+        (await scope.ServiceProvider.GetRequiredService<IEndedSessions>().IsEndedAsync(session, TestContext.Current.CancellationToken)).ShouldBeTrue();
+        var refused = await downstream.RefreshAsync(tokens.RefreshToken!);
+        refused.Error.ShouldBe("invalid_grant", refused.Body.ToString());
+    }
+
+    /// <summary>Fails every delete of provider sessions.</summary>
+    private sealed class FailingProviderSessionDelete : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> NonQueryExecutingAsync(
+            System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result, CancellationToken cancellationToken = default) =>
+            command.CommandText.TrimStart().StartsWith("DELETE", StringComparison.OrdinalIgnoreCase) && command.CommandText.Contains("ProviderSessions", StringComparison.Ordinal)
+                ? throw new InvalidOperationException("The database is unavailable.")
+                : base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+    }
+
+    [Fact]
     public async Task A_provider_that_accepts_the_session_or_can_t_be_reached_keeps_it()
     {
         await using var upstream = await StartUpstreamAsync();

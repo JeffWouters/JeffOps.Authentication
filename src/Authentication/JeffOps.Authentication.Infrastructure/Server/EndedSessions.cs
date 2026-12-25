@@ -42,21 +42,30 @@ internal sealed class DatabaseEndedSessions(AuthenticationDbContext db) : IEnded
     {
         ArgumentException.ThrowIfNullOrEmpty(sessionId);
 
-        // The provider's refresh token kept for the session goes at once, not at the next maintenance pass (AUTHN-6).
-        await db.ProviderSessions.Where(entry => entry.SessionId == sessionId).ExecuteDeleteAsync(cancellationToken).ConfigureAwait(false);
-        if (await db.EndedSessions.AnyAsync(session => session.SessionId == sessionId, cancellationToken).ConfigureAwait(false))
+        // Both writes finish even when the request is aborted: a session half ended would be worse than a slow sign-out.
+        // The ended row first: without the provider's row the session is no longer checked with the provider, so that row
+        // may only go once this one is stored (AUTHN-6).
+        if (!await db.EndedSessions.AnyAsync(session => session.SessionId == sessionId, CancellationToken.None).ConfigureAwait(false))
         {
-            return;
+            var ended = db.EndedSessions.Add(new EndedSession(sessionId, accountId, now.ToUnixTimeMilliseconds()));
+            try
+            {
+                await db.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (DbUpdateException)
+            {
+                // Ended at the same moment by another request: it's ended either way. Anything else isn't, and the provider's
+                // row stays.
+                ended.State = EntityState.Detached;
+                if (!await db.EndedSessions.AsNoTracking().AnyAsync(session => session.SessionId == sessionId, CancellationToken.None).ConfigureAwait(false))
+                {
+                    throw;
+                }
+            }
         }
 
-        db.EndedSessions.Add(new EndedSession(sessionId, accountId, now.ToUnixTimeMilliseconds()));
-        try
-        {
-            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (DbUpdateException)
-        {
-            // Ended at the same moment by another request: it's ended either way.
-        }
+        // Then the provider's refresh token kept for the session goes at once, not at the next maintenance pass, also when
+        // the session was already recorded as ended.
+        await db.ProviderSessions.Where(entry => entry.SessionId == sessionId).ExecuteDeleteAsync(CancellationToken.None).ConfigureAwait(false);
     }
 }
