@@ -259,6 +259,8 @@ public sealed class MalformedRequestTests
         public IReadOnlyList<string> Errors =>
             [.. _entries.Where(entry => entry.Level >= LogLevel.Error).Select(entry => $"{entry.Category}: {entry.Message} {entry.Exception?.GetType().Name}")];
 
+        public IReadOnlyList<string> Messages => [.. _entries.Select(entry => entry.Message)];
+
         public IReadOnlyList<string> WithException =>
             [.. _entries.Where(entry => entry.Exception is not null && entry.Level >= LogLevel.Information).Select(entry => $"{entry.Category}: {entry.Exception!.GetType().Name}")];
 

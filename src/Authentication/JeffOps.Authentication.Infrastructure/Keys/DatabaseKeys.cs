@@ -41,10 +41,12 @@ public sealed class SigningKeyOptions
 /// (<see cref="KeyRotationService"/>); the encryption key (for refresh tokens and codes) is created once. Loads lazily and
 /// creates the first keys itself, so a fresh database works without setup: in a serializable transaction, so replicas
 /// starting together agree on one key of each kind. A key this instance can't decrypt is skipped, never retired (another
-/// instance, with the right key ring, may be using it); when none can be decrypted, loading fails.
+/// instance, with the right key ring, may be using it); when none can be decrypted, loading fails. While another provider
+/// signs (Key Vault, a certificate), the store keeps only the encryption key and creates no signing key (AUTHN-19).
 /// </summary>
 public sealed partial class DatabaseKeyStore(
     IServiceScopeFactory scopes,
+    IServiceProvider services,
     IDataProtectionProvider dataProtection,
     IOptions<SigningKeyOptions> options,
     TimeProvider time,
@@ -56,6 +58,7 @@ public sealed partial class DatabaseKeyStore(
     private readonly Lock _gate = new();
     private Snapshot? _snapshot;
     private string? _announcedSigner;
+    private bool? _signs;
 
     /// <inheritdoc />
     public event EventHandler? KeysChanged;
@@ -68,6 +71,12 @@ public sealed partial class DatabaseKeyStore(
     /// first use and not rotated.
     /// </summary>
     public IReadOnlyList<RSA> GetEncryptionKeys() => Current().Encryption;
+
+    /// <summary>
+    /// Whether the database signs tokens: no other signing key provider is registered. Asked once, when the keys are first
+    /// loaded (the provider is a singleton by then).
+    /// </summary>
+    internal bool Signs => _signs ??= services.GetService<ITokenKeyProvider>() is null or DatabaseKeyStore;
 
     /// <summary>
     /// Re-reads the keys and notifies listeners. Called after rotation creates or retires a key. Readers keep the previous keys
@@ -122,10 +131,11 @@ public sealed partial class DatabaseKeyStore(
             using var scope = scopes.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
             var now = time.GetUtcNow();
+            var signs = Signs;
             var (stored, signing, encryption) = KeyTransaction.Run(db, () =>
             {
                 var stored = db.StoredKeys.Where(key => key.RetiredAt == null).ToList();
-                var signing = LoadOrCreate(db, stored, KeyUse.Signing, now);
+                var signing = signs ? LoadOrCreate(db, stored, KeyUse.Signing, now) : [];
                 var encryption = LoadOrCreate(db, stored, KeyUse.Encryption, now);
                 db.SaveChanges();
                 return (stored, signing, encryption);
@@ -278,6 +288,26 @@ internal sealed partial class KeyRotationService(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var settings = options.Value;
+        if (!store.Signs)
+        {
+            // Another provider signs: nothing to rotate here, and the database's own signing keys are never published.
+            try
+            {
+                await RetireUnusedSigningKeysAsync(stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+            }
+#pragma warning disable CA1031 // Leftover keys are harmless; logged and tried again at the next start.
+            catch (Exception exception)
+#pragma warning restore CA1031
+            {
+                LogRotationFailed(logger, exception);
+            }
+
+            return;
+        }
+
         if (!settings.RotationEnabled)
         {
             return;
@@ -304,8 +334,36 @@ internal sealed partial class KeyRotationService(
         while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
     }
 
+    /// <summary>Retires the stored signing keys while another provider signs: they are unused, and nothing publishes them.</summary>
+    internal async Task RetireUnusedSigningKeysAsync(CancellationToken cancellationToken)
+    {
+        var now = time.GetUtcNow();
+        await using var scope = scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
+        var retired = await KeyTransaction.RunAsync(db, async () =>
+        {
+            var unused = await db.StoredKeys.Where(key => key.RetiredAt == null && key.Use == KeyUse.Signing).ToListAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var key in unused)
+            {
+                key.Retire(now);
+            }
+
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            return unused.Count;
+        }, cancellationToken).ConfigureAwait(false);
+        if (retired > 0)
+        {
+            LogUnusedKeysRetired(logger, retired);
+        }
+    }
+
     internal async Task RotateOnceAsync(CancellationToken cancellationToken)
     {
+        if (!store.Signs)
+        {
+            return;
+        }
+
         var settings = options.Value;
         var now = time.GetUtcNow();
 
@@ -355,4 +413,7 @@ internal sealed partial class KeyRotationService(
 
     [LoggerMessage(EventId = 8204, Level = LogLevel.Error, Message = "Signing-key rotation failed; retrying at the next check.")]
     private static partial void LogRotationFailed(ILogger logger, Exception exception);
+
+    [LoggerMessage(EventId = 8205, Level = LogLevel.Information, Message = "Retired {Count} unused database signing keys: another provider signs.")]
+    private static partial void LogUnusedKeysRetired(ILogger logger, int count);
 }

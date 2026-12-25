@@ -1,3 +1,4 @@
+using JeffOps.Authentication.Application.Abstractions;
 using JeffOps.Authentication.Domain.Keys;
 using JeffOps.Authentication.Infrastructure.Keys;
 using JeffOps.Authentication.Infrastructure.Persistence;
@@ -91,6 +92,47 @@ public sealed class KeyStoreTests
         stored.Count(key => key.Use == KeyUse.Encryption).ShouldBe(1);
         instances.Select(instance => instance.GetSigningKeys().Single().KeyId).Distinct().ShouldHaveSingleItem();
         logs.Errors.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task While_another_provider_signs_the_database_creates_no_signing_keys_and_retires_its_old_ones()
+    {
+        var logs = new MalformedRequestTests.LevelledLogs();
+        await using var server = await TokenServerHost.StartAsync(configure: builder =>
+        {
+            builder.Services.AddSingleton<ILoggerProvider>(logs);
+            builder.Services.AddSingleton<ITokenKeyProvider, FixedKeys>();
+        });
+        var store = server.Services.GetRequiredService<DatabaseKeyStore>();
+        store.GetEncryptionKeys().ShouldNotBeEmpty();
+        store.GetSigningKeys().ShouldBeEmpty();
+
+        // A signing key left from before the other provider took over: retired at start.
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
+            db.StoredKeys.Add(store.CreateKey(KeyUse.Signing, server.Time.GetUtcNow(), TimeSpan.Zero));
+            await db.SaveChangesAsync(TestContext.Current.CancellationToken);
+        }
+
+        var rotation = server.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>().OfType<KeyRotationService>().Single();
+        await rotation.RetireUnusedSigningKeysAsync(TestContext.Current.CancellationToken);
+        server.Time.Advance(TimeSpan.FromDays(31));
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+
+        var active = await ActiveKeysAsync(server);
+        active.ShouldNotContain(key => key.Use == KeyUse.Signing);
+        active.Count(key => key.Use == KeyUse.Encryption).ShouldBe(1);
+        logs.Messages.ShouldNotContain(message => message.StartsWith("Created signing key", StringComparison.Ordinal));
+    }
+
+    private sealed class FixedKeys : ITokenKeyProvider
+    {
+        private readonly IReadOnlyList<SigningKey> _keys = [new("fixed", System.Security.Cryptography.RSA.Create(2048), DateTimeOffset.MinValue)];
+
+        public event EventHandler? KeysChanged { add { } remove { } }
+
+        public IReadOnlyList<SigningKey> GetSigningKeys() => _keys;
     }
 
     private static async Task<List<StoredKey>> ActiveKeysAsync(TokenServerHost server)
