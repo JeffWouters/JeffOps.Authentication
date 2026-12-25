@@ -215,6 +215,13 @@ public sealed class FederationOptions
     public bool? OpenRegistration { get; set; }
 
     /// <summary>
+    /// Origins the sign-in pages' forms may also end up at, per provider name: where a provider's sign-in goes through another
+    /// host than its issuer (a custom domain, a regional login host). Only https origins of configured providers count.
+    /// Default: none; the sign-in pages allow this server, the providers' issuers and the clients' redirect URIs (AUTHN-21).
+    /// </summary>
+    public IDictionary<string, IList<string>> FormActionOrigins { get; } = new Dictionary<string, IList<string>>(StringComparer.Ordinal);
+
+    /// <summary>
     /// Whether the email-domain policy admits <paramref name="email"/>: with <see cref="AllowedEmailDomains"/>, only a verified
     /// address in one of them; without, anyone when <see cref="OpenRegistration"/> is on (by default in Development only).
     /// Applies to external sign-ins and to local self-registration alike.

@@ -836,6 +836,9 @@ public sealed class FederationTests
             ["JeffOps:TokenServer:Federation:OpenRegistration"] = "true",
             ["JeffOps:TokenServer:Features:TenantOidc"] = "false",
             ["JeffOps:TokenServer:Features:TenantSaml"] = "false",
+            ["JeffOps:TokenServer:Federation:FormActionOrigins:upstream:0"] = "https://login.upstream.test/common",
+            ["JeffOps:TokenServer:Federation:FormActionOrigins:upstream:1"] = "http://plain.upstream.test",
+            ["JeffOps:TokenServer:Federation:FormActionOrigins:nobody:0"] = "https://nobody.test",
         });
 
         var response = await downstream.Client.GetAsync(new Uri("account/login", UriKind.Relative), TestContext.Current.CancellationToken);
@@ -843,6 +846,9 @@ public sealed class FederationTests
         var policy = response.Headers.GetValues("Content-Security-Policy").Single();
         policy.ShouldContain("form-action 'self' ");
         policy.ShouldContain("https://upstream.test", customMessage: "the provider's authorization endpoint");
+        policy.ShouldContain("https://login.upstream.test", customMessage: "an extra origin configured for the provider");
+        policy.ShouldNotContain("plain.upstream.test", customMessage: "https only");
+        policy.ShouldNotContain("nobody.test", customMessage: "only for configured providers");
         policy.ShouldContain("https://bff.test", customMessage: "a client's redirect URI");
         policy.ShouldNotContain(" https:;", customMessage: "not any https origin");
     }
