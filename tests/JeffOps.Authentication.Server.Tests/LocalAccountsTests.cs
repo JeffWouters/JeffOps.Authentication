@@ -270,7 +270,13 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
         // The client signs the laptop out, naming the session with its ID token.
         await laptop.GetAsync(null!, "connect/endsession?id_token_hint=" + Uri.EscapeDataString(onLaptop.IdToken!));
 
-        // The client is told which session ended, so it drops that one only.
+        // The client is told which session ended, so it drops that one only (in the background: waited for, at most 5 s).
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (_backchannel.LogoutTokens.IsEmpty && waited.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            await Task.Delay(20, TestContext.Current.CancellationToken);
+        }
+
         var logout = new JsonWebToken(_backchannel.LogoutTokens.ShouldHaveSingleItem());
         logout.Subject.ShouldBe(accountId.ToString());
         logout.GetClaim("sid").Value.ShouldBe(laptopSession);
