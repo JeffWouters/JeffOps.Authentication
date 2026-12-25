@@ -9,13 +9,14 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 
 - **Security events** (AZ-3). `SecurityEvents` (category `JeffOps.Authentication.SecurityEvents`, event ids 8861–8865)
   writes one line per event, starting with a fixed name a host's alerts can match: `sec:sign_in_failed` (a provider's
-  answer refused at the federation callback, a wrong local password or code, an inactive account; with `silent` for
-  `prompt=none` rounds), `sec:lockout` (a local sign-in step refused for a locked account), `sec:refresh_reuse` (a refresh
-  token used again after the leeway), `sec:client_auth_failed` (any `invalid_client` answer) and
-  `sec:account_deleted_retention` (an account deleted by the `inactive` or `no_access` rule). A line carries the opaque
-  account id and a configured client id only (`-` otherwise), never an address, a name or a client IP. Failed and
-  locked-out `LocalSignInResult`s now carry the account id when the step found one.
-- **Accounts nobody uses** (D35, AUTHN-12). `InactiveAccounts:DeleteWithoutAccessAfter` deletes an account that never
+  answer refused at the federation callback, a wrong local password, code or passkey, an inactive account; reason
+  `invalid_callback` for a callback without a valid sign-in state; with `silent` for `prompt=none` rounds, which are
+  written at Information, the rest at Warning), `sec:lockout` (a local sign-in step refused for a locked account),
+  `sec:refresh_reuse` (a refresh token used again after the leeway), `sec:client_auth_failed` (any `invalid_client`
+  answer) and `sec:account_deleted_retention` (per retention pass and rule, `inactive` or `no_access`: a count, no account
+  ids; each deletion is audited as `account.deleted`). A line carries the opaque account id and a configured client id
+  only (`-` otherwise), never an address, a name or a client IP. Failed and locked-out `LocalSignInResult`s now carry the
+  account id when the step found one.- **Accounts nobody uses** (D35, AUTHN-12). `InactiveAccounts:DeleteWithoutAccessAfter` deletes an account that never
   received access (no sign-in that gave a client a code, no Tenancy membership) that long after it was created, without
   notice (reason `no_access`). `InactiveAccounts:DeleteAfterMonths` counts inactivity in calendar months instead of
   `DeleteAfter`. **Breaking:** the inactivity notice is no longer an `INotifier` user notification
