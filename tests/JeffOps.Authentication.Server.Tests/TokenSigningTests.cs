@@ -172,6 +172,70 @@ public sealed class TokenSigningTests
     }
 
     [Fact]
+    public async Task A_locally_signed_refresh_token_is_introspected_as_active_and_once_revoked_is_inactive_and_refused()
+    {
+        await using var server = await StartAsync(new RemoteKey());
+        var account = await server.CreateAccountAsync();
+        var tokens = await server.SignInAsync(account.Id, scope: Scope);
+        Header(Inner(server, tokens.RefreshToken!)).Alg.ShouldBe(ServerTokenSigning.LocalAlgorithm);
+        await AllowIntrospectionAsync(server);
+
+        (await IntrospectAsync(server, tokens.RefreshToken!)).GetProperty("active").GetBoolean().ShouldBeTrue("a live refresh token");
+
+        var revoked = await PostAsync(server, "connect/revoke", tokens.RefreshToken!);
+        revoked.StatusCode.ShouldBe(HttpStatusCode.OK, await revoked.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+
+        (await IntrospectAsync(server, tokens.RefreshToken!)).GetProperty("active").GetBoolean().ShouldBeFalse("revoked");
+        (await server.RefreshAsync(tokens.RefreshToken!)).Error.ShouldBe("invalid_grant", "revoking it took effect");
+    }
+
+    [Fact]
+    public async Task A_refresh_token_signed_with_a_stranger_key_is_not_active_at_introspection()
+    {
+        await using var server = await StartAsync(new RemoteKey());
+        var account = await server.CreateAccountAsync();
+        var tokens = await server.SignInAsync(account.Id, scope: Scope);
+        var forged = Resign(server, tokens.RefreshToken!, new SigningCredentials(
+            new SymmetricSecurityKey(RandomNumberGenerator.GetBytes(64)) { KeyId = LocalKey(server).KeyId }, ServerTokenSigning.LocalAlgorithm));
+        await AllowIntrospectionAsync(server);
+
+        (await IntrospectAsync(server, forged)).GetProperty("active").GetBoolean().ShouldBeFalse();
+        (await IntrospectAsync(server, tokens.RefreshToken!)).GetProperty("active").GetBoolean().ShouldBeTrue();
+    }
+
+    private static Task<HttpResponseMessage> PostAsync(TokenServerHost server, string path, string token) =>
+        server.Client.PostAsync(new Uri(path, UriKind.Relative), new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["token"] = token,
+            ["client_id"] = TokenServerHost.BffClient,
+            ["client_secret"] = TokenServerHost.BffSecret,
+        }), TestContext.Current.CancellationToken);
+
+    /// <summary>No configured client may introspect (the seeder grants it to none): the test lets the BFF client.</summary>
+    private static async Task AllowIntrospectionAsync(TokenServerHost server)
+    {
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            var applications = scope.ServiceProvider.GetRequiredService<OpenIddict.Abstractions.IOpenIddictApplicationManager>();
+            var application = (await applications.FindByClientIdAsync(TokenServerHost.BffClient, TestContext.Current.CancellationToken)).ShouldNotBeNull();
+            var descriptor = new OpenIddict.Abstractions.OpenIddictApplicationDescriptor();
+            await applications.PopulateAsync(descriptor, application, TestContext.Current.CancellationToken);
+            descriptor.Permissions.Add(OpenIddict.Abstractions.OpenIddictConstants.Permissions.Endpoints.Introspection);
+            await applications.UpdateAsync(application, descriptor, TestContext.Current.CancellationToken);
+        }
+
+        server.Services.GetRequiredService<ClientSnapshots>().Forget(TokenServerHost.BffClient);
+    }
+
+    private static async Task<JsonElement> IntrospectAsync(TokenServerHost server, string token)
+    {
+        var response = await PostAsync(server, "connect/introspect", token);
+        var body = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        response.StatusCode.ShouldBe(HttpStatusCode.OK, body);
+        return JsonDocument.Parse(body).RootElement.Clone();
+    }
+
+    [Fact]
     public async Task While_the_database_signs_everything_its_signing_key_still_signs_refresh_tokens()
     {
         await using var server = await TokenServerHost.StartAsync();

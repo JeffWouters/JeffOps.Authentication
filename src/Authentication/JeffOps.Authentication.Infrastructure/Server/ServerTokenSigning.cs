@@ -93,9 +93,11 @@ internal static class ServerTokenSigning
         {
             ArgumentNullException.ThrowIfNull(context);
 
-            // Client assertions are validated with the client's own keys: untouched.
+            // No valid types listed means any type (revocation, introspection): the resolver still limits the local key to a
+            // token whose signed header names a server-only type. Client assertions (validated with the client's own keys)
+            // and validations of other types only are untouched.
             if (context.TokenValidationParameters is not { } parameters
-                || !context.ValidTokenTypes.Any(IsServerOnly))
+                || (context.ValidTokenTypes.Count > 0 && !context.ValidTokenTypes.Any(IsServerOnly)))
             {
                 return default;
             }
