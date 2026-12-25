@@ -21,7 +21,6 @@ public sealed record RefreshSessionCommand(ClaimsPrincipal Stored, IReadOnlyColl
 
 public sealed class RefreshSessionHandler(
     IAccountRepository accounts,
-    IUnitOfWork unitOfWork,
     SessionBuilder sessions,
     IEndedSessions endedSessions,
     JeffOps.Authentication.Application.Federation.ProviderSessionGuard providerSessions,
@@ -100,9 +99,13 @@ public sealed class RefreshSessionHandler(
         claims.AddRange(JeffOps.Authentication.Application.Federation.UpstreamIdentity.Refreshed(
             JeffOps.Authentication.Application.Federation.UpstreamIdentity.FromGrant(stored, client, names), provider.Claims, client, names));
 
-        if (account.RecordActivity(time.GetUtcNow()))
+        // A refresh is access too, recorded if a sign-in (on an instance that didn't record it yet) wasn't; saved only while the
+        // account is still active, so a sweep deleting it meanwhile wins and the refresh is refused.
+        var accessed = account.RecordAccess(time.GetUtcNow());
+        var active = account.RecordActivity(time.GetUtcNow());
+        if ((active || accessed) && !await accounts.TrySaveUseAsync(account, cancellationToken).ConfigureAwait(false))
         {
-            await unitOfWork.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            return Error.Unauthorized(GrantErrors.AccountInactive, "This account is not active.");
         }
 
         return new IssuedIdentity(account.Id.ToString(), claims, command.Scopes)

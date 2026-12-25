@@ -28,8 +28,16 @@ namespace JeffOps.Authentication.Persistence.SqlServer.Migrations
                     b.Property<Guid>("Id")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<long?>("AccessSeenAt")
+                        .HasColumnType("bigint")
+                        .HasColumnName("AccessSeenAtUnixMs");
+
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("datetimeoffset");
+
+                    b.Property<long?>("DeletionNoticeSentAt")
+                        .HasColumnType("bigint")
+                        .HasColumnName("DeletionNoticeSentAtUnixMs");
 
                     b.Property<long?>("DeletionWarnedAt")
                         .HasColumnType("bigint")
@@ -68,11 +76,15 @@ namespace JeffOps.Authentication.Persistence.SqlServer.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("DeletionNoticeSentAt");
+
                     b.HasIndex("DeletionWarnedAt");
 
                     b.HasIndex("Email");
 
                     b.HasIndex("LastActiveAt");
+
+                    b.HasIndex("AccessSeenAt", "LastActiveAt");
 
                     b.ToTable("Accounts", "auth");
                 });

@@ -351,7 +351,7 @@ public static class AuthenticationServiceCollectionExtensions
         server.Scopes.Add(AccountApi.Scope);
     }
 
-    private sealed class TokenServerOptionsValidator(IHostEnvironment environment, Abstractions.Claims.ClaimNames names) : IValidateOptions<TokenServerOptions>
+    private sealed class TokenServerOptionsValidator(IHostEnvironment environment, Abstractions.Claims.ClaimNames names, TimeProvider time) : IValidateOptions<TokenServerOptions>
     {
         public ValidateOptionsResult Validate(string? name, TokenServerOptions options)
         {
@@ -431,11 +431,40 @@ public static class AuthenticationServiceCollectionExtensions
                     .Where(type => Application.Federation.UpstreamIdentity.IsReserved(type, names))
                     .Select(type => $"Client '{client.ClientId}' can't receive '{type}' from a provider (UpstreamClaims): it is this server's own claim.")));
 
-            if (options.InactiveAccounts.DeleteAfter is { } deleteAfter
-                && (options.InactiveAccounts.WarnBefore <= TimeSpan.Zero || deleteAfter <= options.InactiveAccounts.WarnBefore || options.InactiveAccounts.CheckInterval <= TimeSpan.Zero))
+            var inactive = options.InactiveAccounts;
+            if (inactive.DeleteAfter is { } deleteAfter
+                && (inactive.WarnBefore <= TimeSpan.Zero || deleteAfter <= inactive.WarnBefore))
             {
-                failures.Add("InactiveAccounts: DeleteAfter must be longer than a positive WarnBefore, with a positive CheckInterval.");
+                failures.Add("InactiveAccounts: DeleteAfter must be longer than a positive WarnBefore.");
             }
+
+            if (inactive.DeleteAfterMonths is { } months
+                && (inactive.DeleteAfter is not null || months < 1 || inactive.WarnBefore <= TimeSpan.Zero || TimeSpan.FromDays(28 * months) <= inactive.WarnBefore))
+            {
+                failures.Add("InactiveAccounts: DeleteAfterMonths must be at least 1, longer than a positive WarnBefore, and not set with DeleteAfter.");
+            }
+
+            if (inactive.DeleteWithoutAccessAfter is { } withoutAccess && withoutAccess < TimeSpan.FromDays(1))
+            {
+                failures.Add("InactiveAccounts: DeleteWithoutAccessAfter must be at least a day.");
+            }
+
+            // A since in the future by more than the deploy margin (a typo of the year) would keep the rule off for good; one
+            // without the UTC offset would be read in the host's zone. Both are refused at startup, as is a rule without one.
+            if (inactive.DeleteWithoutAccessAfter is not null
+                && (inactive.NoAccessRuleSince is not { } since || since.Offset != TimeSpan.Zero || since > time.GetUtcNow().AddDays(2)))
+            {
+                failures.Add("InactiveAccounts: DeleteWithoutAccessAfter needs NoAccessRuleSince, a UTC time (ending in Z) no later than two days from now.");
+            }
+
+            if (inactive.Enabled && inactive.CheckInterval <= TimeSpan.Zero)
+            {
+                failures.Add("InactiveAccounts: CheckInterval must be positive.");
+            }
+
+            failures.AddRange(inactive.NoticeTexts
+                .Where(text => !text.Value.Contains("{date}", StringComparison.Ordinal))
+                .Select(text => $"InactiveAccounts: NoticeTexts:{text.Key} needs a {{date}} placeholder."));
 
             failures.AddRange(options.Clients
                 .Where(client => client.SessionLifetime <= TimeSpan.Zero)

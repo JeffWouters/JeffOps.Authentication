@@ -67,8 +67,12 @@ public sealed class AuthenticationDbContext(DbContextOptions<AuthenticationDbCon
             // Unix milliseconds on every provider, so inactive accounts are found by range (SQLite can't compare DateTimeOffset).
             account.Property(entity => entity.LastActiveAt).HasConversion(UnixMilliseconds).HasColumnName("LastActiveAtUnixMs");
             account.Property(entity => entity.DeletionWarnedAt).HasConversion(UnixMilliseconds).HasColumnName("DeletionWarnedAtUnixMs");
+            account.Property(entity => entity.DeletionNoticeSentAt).HasConversion(UnixMilliseconds).HasColumnName("DeletionNoticeSentAtUnixMs");
+            account.Property(entity => entity.AccessSeenAt).HasConversion(UnixMilliseconds).HasColumnName("AccessSeenAtUnixMs");
             account.HasIndex(entity => entity.LastActiveAt);
             account.HasIndex(entity => entity.DeletionWarnedAt);
+            account.HasIndex(entity => entity.DeletionNoticeSentAt);
+            account.HasIndex(entity => new { entity.AccessSeenAt, entity.LastActiveAt });
             account.HasIndex(entity => entity.Email);
             account.Ignore(entity => entity.DomainEvents);
             account.Ignore(entity => entity.CanAuthenticate);

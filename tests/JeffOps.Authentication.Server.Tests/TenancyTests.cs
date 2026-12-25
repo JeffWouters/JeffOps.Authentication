@@ -181,6 +181,49 @@ public sealed class TenancyTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_member_who_never_signed_in_to_a_client_is_kept_and_an_accepted_invitation_loses_the_address_with_the_account()
+    {
+        await StartAsync(
+            new()
+            {
+                ["JeffOps:TokenServer:InactiveAccounts:DeleteWithoutAccessAfter"] = "30.00:00:00",
+                ["JeffOps:TokenServer:InactiveAccounts:NoAccessRuleSince"] = DateTimeOffset.UtcNow.AddMinutes(-5).ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+            },
+            configure: builder => builder.Services.Remove(builder.Services.Single(service => service.ImplementationType == typeof(Infrastructure.Server.InactiveAccountMaintenance))));
+        var operatorToken = await OperatorTokenAsync();
+        var admin = await _host.CreateAccountAsync("admin@contoso.test");
+        var tenant = await CreateTenantAsync(operatorToken, "Contoso", firstAdmin: admin.Id);
+        var member = await _host.CreateAccountAsync("member@contoso.test");
+        await PostAsync(operatorToken, $"{TenancyEndpointRouteBuilderExtensions.OperatorRoutes}/{tenant}/members", new { accountId = member.Id, role = "Member" });
+        await _host.CreateAccountAsync("stranger@example.com");
+
+        // Accepted, then the account is deleted: the address the invitation went to goes with it, the invitation stays by id.
+        var adminToken = (await _host.SignInAsync(admin.Id)).AccessToken!;
+        var invitation = await PostAsync(adminToken, TenancyEndpointRouteBuilderExtensions.TenantRoutes + "/invitations", new { email = "invitee@contoso.test", role = "Member" });
+        var token = Uri.UnescapeDataString(new Uri(invitation.GetProperty("link").GetString()!).AbsolutePath["/invitations/".Length..]);
+        var invitee = await _host.CreateAccountAsync("invitee@contoso.test");
+        var inviteeToken = (await _host.SignInAsync(invitee.Id)).AccessToken!;
+        await PostAsync(inviteeToken, TenancyEndpointRouteBuilderExtensions.AcceptRoute, new { token });
+        (await _host.SendAsync(HttpMethod.Delete, "account", inviteeToken)).StatusCode.ShouldBe(HttpStatusCode.NoContent);
+        await using (var scope = _host.Services.CreateAsyncScope())
+        {
+            var accepted = scope.ServiceProvider.GetRequiredService<TenancyDbContext>().Invitations.Single(row => row.AcceptedBy == invitee.Id);
+            accepted.Email.ShouldBeNull();
+        }
+
+        _host.Time.Advance(TimeSpan.FromDays(30));
+        await using (var scope = _host.Services.CreateAsyncScope())
+        {
+            var result = await scope.ServiceProvider.GetRequiredService<ICommandHandler<JeffOps.Authentication.Application.Features.Accounts.DeleteInactiveAccountsCommand, JeffOps.Authentication.Application.Features.Accounts.InactiveAccountsResult>>()
+                .HandleAsync(new(), TestContext.Current.CancellationToken);
+            result.Value.DeletedWithoutAccess.ShouldBe(1);
+        }
+
+        (await _host.FindAccountAsync("stranger@example.com")).ShouldBeNull();
+        (await _host.FindAccountAsync("member@contoso.test"))!.AccessSeenAt.ShouldNotBeNull("a membership is access");
+    }
+
+    [Fact]
     public async Task The_invitation_page_asks_for_a_sign_in_first()
     {
         await StartAsync();
@@ -279,7 +322,7 @@ public sealed class TenancyTests : IAsyncDisposable
 
     // ---- Helpers -------------------------------------------------------------------------------------------------------
 
-    private async Task StartAsync(Dictionary<string, string?>? extra = null, Action<Microsoft.AspNetCore.Builder.WebApplication>? first = null)
+    private async Task StartAsync(Dictionary<string, string?>? extra = null, Action<Microsoft.AspNetCore.Builder.WebApplication>? first = null, Action<WebApplicationBuilder>? configure = null)
     {
         var settings = new Dictionary<string, string?>
         {
@@ -301,6 +344,7 @@ public sealed class TenancyTests : IAsyncDisposable
                 builder.Services.AddSingleton(_tenantProviders);
                 builder.Services.AddScoped<ITenantProviderDirectory>(provider => provider.GetRequiredService<FakeTenantProviders>());
                 new AuthenticationBuilder(builder.Services, builder.Configuration).AddTenancy().UseTestDatabase(_database);
+                configure?.Invoke(builder);
             },
             map: app => app.MapJeffOpsTenancy(),
             first: first);

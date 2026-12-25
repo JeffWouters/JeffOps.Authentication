@@ -7,6 +7,31 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 
 ### Security
 
+- **Accounts nobody uses** (D35, AUTHN-12). `InactiveAccounts:DeleteWithoutAccessAfter` deletes an account that never
+  received access (no sign-in that gave a client a code, no Tenancy membership) that long after it was created, without
+  notice (reason `no_access`). `InactiveAccounts:DeleteAfterMonths` counts inactivity in calendar months instead of
+  `DeleteAfter`. **Breaking:** the inactivity notice is no longer an `INotifier` user notification
+  (`account.deletion_scheduled`) but an `AccountDeletionNotice` for the host's `IAccountDeletionNotifier` (address, date,
+  `InactiveAccounts:NoticeTexts` by language, idempotency key); without one registered, inactive accounts are not deleted
+  at all (Warning 8843). Each account is claimed in the replay store before it is told or deleted, so several instances
+  tell and delete it once; an account that couldn't be deleted is told afresh before it goes. Deleting an account also
+  clears the email address on the invitations it accepted. SQL Server migration `AccountAccessAndNotice` (existing
+  accounts count as having received access).
+  - The no-access rule needs `InactiveAccounts:NoAccessRuleSince` (UTC, at most two days from startup): only accounts
+    created after it are deleted, older ones count as having received access. Refreshes and PAT exchanges record access
+    too, so a sign-in on an instance from before this change still counts.
+  - An account the sweep deletes is first claimed in its row (new status `AccountStatus.Deleting`, only while still due);
+    a sign-in, refresh or PAT exchange saves its use only while the account is active, and is refused
+    (`account_inactive`) while it is being deleted, instead of failing. Enable and disable leave a deleting account alone.
+  - One account whose deletion or notice fails is skipped and given back; the others still go (Warning 8844, a count).
+  - **Breaking (API):** `IAccountRepository` changed: `ListToWarnOfDeletionAsync` takes a `queuedBefore`, and it gained
+    `ListWithoutAccessAsync`, `ReadRetentionStateAsync`, `TryMarkNoticeSentAsync`, `MarkAccessSeenAsync`,
+    `TrySaveUseAsync`, `TryClaimWithoutAccessAsync`, `TryClaimInactiveAsync`, `ReleaseDeletionClaimAsync` and `Forget`.
+    `InactiveAccountsResult` has two more positional parameters (`DeletedWithoutAccess`, `Failed`, both defaulting to 0),
+    which changes its constructor and deconstruction. `DeleteInactiveAccountsHandler` takes `IAccountAccessEvidence`,
+    `IAccountDeletionNotifier` and `IReplayCache`; `StartSessionHandler` and `RefreshSessionHandler` no longer take
+    `IUnitOfWork`. `AccountStatus` has a new member, `Deleting`.
+
 - `Microsoft.Bcl.Cryptography` pinned to 10.0.16: 10.0.2, pulled in by the token libraries, has a high severity advisory.
 - **Anonymous store growth** (D32). Pushed authorization requests, device and user codes, the OpenIddict client's state
   tokens (a sign-in at an upstream provider) and authorization codes are deleted every minute once expired longer than
