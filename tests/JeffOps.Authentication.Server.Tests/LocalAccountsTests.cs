@@ -14,6 +14,7 @@ using JeffOps.Authentication.LocalAccounts.Infrastructure;
 using JeffOps.Authentication.SharedKernel.Handlers;
 using JeffOps.Authentication.Tests.Shared;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.IdentityModel.JsonWebTokens;
 
 namespace JeffOps.Authentication.Server.Tests;
@@ -675,7 +676,7 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
         (await login.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken)).GetProperty("code").GetString().ShouldBe("email_not_verified");
     }
 
-    private async Task<TokenServerHost> StartAsync(Dictionary<string, string?>? overrides = null, bool enabled = true, bool malformedForms = true)
+    private async Task<TokenServerHost> StartAsync(Dictionary<string, string?>? overrides = null, bool enabled = true, bool malformedForms = true, ILoggerProvider? logs = null)
     {
         var settings = new Dictionary<string, string?>
         {
@@ -698,6 +699,12 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
             configure: builder =>
             {
                 builder.Services.AddSingleton(_email);
+                if (logs is not null)
+                {
+                    builder.Logging.SetMinimumLevel(LogLevel.Debug);
+                    builder.Services.AddSingleton(logs);
+                }
+
                 builder.Services.AddHttpClient("JeffOps.BackchannelLogout").ConfigurePrimaryHttpMessageHandler(() => _backchannel);
                 new AuthenticationBuilder(builder.Services, builder.Configuration)
                     .AddLocalAccounts()
@@ -724,6 +731,30 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
         }
 
         statuses.ShouldBe([HttpStatusCode.BadRequest, HttpStatusCode.BadRequest, HttpStatusCode.TooManyRequests]);
+    }
+
+    [Theory]
+    [InlineData("text/plain")]
+    [InlineData(null)]
+    public async Task A_hosted_form_post_that_isn_t_a_form_is_a_400_without_an_error(string? contentType)
+    {
+        // A valid antiforgery token in the header, so the endpoint itself sees a body that is no form.
+        var logs = new MalformedRequestTests.LevelledLogs();
+        var host = await StartAsync(logs: logs);
+        using var browser = new Browser(host);
+        var html = await (await browser.GetAsync(host, "account/login?returnUrl=%2Fdone")).Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        using var request = new HttpRequestMessage(HttpMethod.Post, "account/local/login") { Content = new ByteArrayContent(Encoding.ASCII.GetBytes("email=a@example.com&password=x")) };
+        if (contentType is not null)
+        {
+            request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+        }
+
+        request.Headers.Add("RequestVerificationToken", AntiforgeryToken().Match(html).Groups[1].Value);
+        var response = await browser.SendAsync(request);
+
+        response.StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+        logs.Errors.ShouldBeEmpty();
+        logs.WithException.ShouldBeEmpty();
     }
 
     private async Task<Guid> RegisterVerifiedAsync(TokenServerHost host, string email)

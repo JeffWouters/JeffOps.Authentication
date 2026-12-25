@@ -124,7 +124,12 @@ public static class LocalAccountEndpointRouteBuilderExtensions
             return TypedResults.BadRequest();
         }
 
-        var form = await context.Request.ReadFormAsync(context.RequestAborted).ConfigureAwait(false);
+        var (form, refusal) = await LocalAccountForms.RequiredFormAsync(context.Request).ConfigureAwait(false);
+        if (form is null)
+        {
+            return refusal!;
+        }
+
         var email = form["email"].ToString();
         var returnUrl = LocalOrRoot(form["returnUrl"].ToString());
 
@@ -167,7 +172,12 @@ public static class LocalAccountEndpointRouteBuilderExtensions
             return TypedResults.BadRequest();
         }
 
-        var form = await context.Request.ReadFormAsync(context.RequestAborted).ConfigureAwait(false);
+        var (form, refusal) = await LocalAccountForms.RequiredFormAsync(context.Request).ConfigureAwait(false);
+        if (form is null)
+        {
+            return refusal!;
+        }
+
         var returnUrl = LocalOrRoot(form["returnUrl"].ToString());
 
         if (PendingAccount(context, time) is not { } pending)
@@ -204,7 +214,12 @@ public static class LocalAccountEndpointRouteBuilderExtensions
             return TypedResults.BadRequest();
         }
 
-        var form = await context.Request.ReadFormAsync(context.RequestAborted).ConfigureAwait(false);
+        var (form, refusal) = await LocalAccountForms.RequiredFormAsync(context.Request).ConfigureAwait(false);
+        if (form is null)
+        {
+            return refusal!;
+        }
+
         var returnUrl = LocalOrRoot(form["returnUrl"].ToString());
         if (PendingAccount(context, time) is not { } pending)
         {
@@ -228,7 +243,12 @@ public static class LocalAccountEndpointRouteBuilderExtensions
             return TypedResults.BadRequest();
         }
 
-        var form = await context.Request.ReadFormAsync(context.RequestAborted).ConfigureAwait(false);
+        var (form, refusal) = await LocalAccountForms.RequiredFormAsync(context.Request).ConfigureAwait(false);
+        if (form is null)
+        {
+            return refusal!;
+        }
+
         var token = form["token"].ToString();
         var result = await handler.HandleAsync(new VerifyEmailCommand(token), context.RequestAborted).ConfigureAwait(false);
         return Results.Redirect(result.IsSuccess
@@ -244,7 +264,12 @@ public static class LocalAccountEndpointRouteBuilderExtensions
         }
 
         // The same answer whether or not the address has an account.
-        var form = await context.Request.ReadFormAsync(context.RequestAborted).ConfigureAwait(false);
+        var (form, refusal) = await LocalAccountForms.RequiredFormAsync(context.Request).ConfigureAwait(false);
+        if (form is null)
+        {
+            return refusal!;
+        }
+
         await handler.HandleAsync(new RequestPasswordResetCommand(form["email"].ToString()), context.RequestAborted).ConfigureAwait(false);
         return Results.Redirect($"{ForgotPasswordPage}?sent=1");
     }
@@ -256,7 +281,12 @@ public static class LocalAccountEndpointRouteBuilderExtensions
             return TypedResults.BadRequest();
         }
 
-        var form = await context.Request.ReadFormAsync(context.RequestAborted).ConfigureAwait(false);
+        var (form, refusal) = await LocalAccountForms.RequiredFormAsync(context.Request).ConfigureAwait(false);
+        if (form is null)
+        {
+            return refusal!;
+        }
+
         var token = form["token"].ToString();
         var result = await handler.HandleAsync(new ResetPasswordCommand(token, form["password"].ToString()), context.RequestAborted).ConfigureAwait(false);
         if (result.IsSuccess)

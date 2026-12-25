@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Threading.RateLimiting;
+using JeffOps.Authentication.Abstractions.RateLimiting;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -145,7 +146,7 @@ public sealed class MalformedRequestTests
             {
                 options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
                 options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context => RateLimitPartition.GetFixedWindowLimiter(
-                    context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                    ClientAddressPartition.Key(context.Connection.RemoteIpAddress),
                     _ => new FixedWindowRateLimiterOptions { PermitLimit = 3, Window = TimeSpan.FromHours(1), QueueLimit = 0 }));
             }),
             first: app => app.UseRateLimiter());
@@ -248,7 +249,7 @@ public sealed class MalformedRequestTests
             first: first,
             refuseMultipart: refuseMultipart);
     /// <summary>Every log row with its level and whether it carries an exception.</summary>
-    private sealed class LevelledLogs : ILoggerProvider
+    internal sealed class LevelledLogs : ILoggerProvider
     {
         private readonly ConcurrentQueue<(string Category, LogLevel Level, string Message, Exception? Exception)> _entries = new();
 

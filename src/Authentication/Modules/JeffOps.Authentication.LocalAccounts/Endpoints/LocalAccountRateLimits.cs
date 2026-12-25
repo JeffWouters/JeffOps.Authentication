@@ -2,6 +2,7 @@ using System.Globalization;
 using JeffOps.Authentication.Abstractions.RateLimiting;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
@@ -36,7 +37,7 @@ internal static class LocalAccountRateLimits
         var wait = TimeSpan.Zero;
         if (options.Enabled && !limiter.TryAcquire(perAddress, RateLimitPartitions.For(addressKind, address), out wait))
         {
-            return await LimitedAsync(http, wait, whenLimited).ConfigureAwait(false);
+            return Limited(http, wait, whenLimited);
         }
 
         // A form that can't be read is the client's mistake (400, or 413), with the limits on or off; a client that went
@@ -44,7 +45,7 @@ internal static class LocalAccountRateLimits
         var (email, unreadable) = await EmailOfAsync(context).ConfigureAwait(false);
         if (unreadable is { } status)
         {
-            return status == Aborted ? Results.Empty : Results.StatusCode(status);
+            return status == LocalAccountForms.Aborted ? Results.Empty : Results.StatusCode(status);
         }
 
         if (!options.Enabled || email is null || limiter.TryAcquire(perEmail, RateLimitPartitions.For(emailKind, email), out wait))
@@ -52,21 +53,24 @@ internal static class LocalAccountRateLimits
             return null;
         }
 
-        return await LimitedAsync(http, wait, whenLimited).ConfigureAwait(false);
+        return Limited(http, wait, whenLimited);
     }
 
-    /// <summary>The 429, or the endpoint's own answer to it when it has one and the form (which it may read) can be read.</summary>
-    private static async ValueTask<IResult> LimitedAsync(HttpContext http, TimeSpan wait, Func<HttpContext, IResult>? whenLimited)
+    /// <summary>
+    /// The 429, or the endpoint's own answer to it when it has one and the form it may read has been read already (a refusal
+    /// before the read doesn't read the body for it).
+    /// </summary>
+    private static IResult Limited(HttpContext http, TimeSpan wait, Func<HttpContext, IResult>? whenLimited)
     {
         http.Response.Headers.RetryAfter = Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
-        return whenLimited is not null && (await ReadFormAsync(http.Request).ConfigureAwait(false)).Unreadable is null
+        return whenLimited is not null && http.Request.HasFormContentType && http.Features.Get<IFormFeature>()?.Form is not null
             ? whenLimited(http)
             : Results.Text("Too many requests. Try again later.", "text/plain", statusCode: StatusCodes.Status429TooManyRequests);
     }
 
     /// <summary>
     /// The email address the request is about (JSON body or form), lowercased; null when it names none. Or the status to
-    /// refuse the request with when its form can't be read (<see cref="Aborted"/>: the client went away).
+    /// refuse the request with when its form can't be read (<see cref="LocalAccountForms.Aborted"/>: the client went away).
     /// </summary>
     private static async ValueTask<(string? Email, int? Unreadable)> EmailOfAsync(EndpointFilterInvocationContext context)
     {
@@ -74,7 +78,7 @@ internal static class LocalAccountRateLimits
             ?? context.Arguments.OfType<EmailRequest>().FirstOrDefault()?.Email;
         if (email is null)
         {
-            var (form, unreadable) = await ReadFormAsync(context.HttpContext.Request).ConfigureAwait(false);
+            var (form, unreadable) = await LocalAccountForms.ReadFormAsync(context.HttpContext.Request).ConfigureAwait(false);
             if (unreadable is not null)
             {
                 return (null, unreadable);
@@ -84,37 +88,5 @@ internal static class LocalAccountRateLimits
         }
 
         return (string.IsNullOrWhiteSpace(email) ? null : email.Trim().ToLowerInvariant(), null);
-    }
-
-    private const int Aborted = 0;
-
-    /// <summary>
-    /// The request's form (null when it has none), or the status to refuse it with when it can't be read. Only the read
-    /// itself is guarded: an <see cref="IOException"/> here is a body cut off, not a failure elsewhere.
-    /// </summary>
-    private static async ValueTask<(IFormCollection? Form, int? Unreadable)> ReadFormAsync(HttpRequest request)
-    {
-        if (!request.HasFormContentType)
-        {
-            return (null, null);
-        }
-
-        var aborted = request.HttpContext.RequestAborted;
-        try
-        {
-            return (await request.ReadFormAsync(aborted).ConfigureAwait(false), null);
-        }
-        catch (Exception exception) when (aborted.IsCancellationRequested && exception is OperationCanceledException or IOException)
-        {
-            return (null, Aborted);
-        }
-        catch (BadHttpRequestException exception)
-        {
-            return (null, exception.StatusCode);
-        }
-        catch (Exception exception) when (exception is InvalidDataException or IOException)
-        {
-            return (null, StatusCodes.Status400BadRequest);
-        }
     }
 }
