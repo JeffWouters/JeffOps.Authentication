@@ -41,7 +41,7 @@ public sealed class MalformedRequestTests
         logs.Errors.ShouldBeEmpty();
     }
 
-    public static TheoryData<string> AnonymousPostEndpoints() =>
+    private static readonly string[] ProtocolPostEndpoints =
     [
         "connect/token",
         "connect/authorize",
@@ -54,39 +54,95 @@ public sealed class MalformedRequestTests
         "connect/verify",
     ];
 
-    [Theory]
-    [MemberData(nameof(AnonymousPostEndpoints))]
-    public async Task A_form_with_too_many_fields_is_refused_without_an_error(string path)
+    /// <summary>Each protocol endpoint, with the host's malformed-form middleware in front and without (the token server's own handling).</summary>
+    public static TheoryData<string, bool> AnonymousPostEndpoints()
     {
-        var body = string.Join('&', Enumerable.Range(0, 1025).Select(i => $"f{i}=x"));
-        await AssertRefusedAsync(path, body);
+        var data = new TheoryData<string, bool>();
+        foreach (var path in ProtocolPostEndpoints)
+        {
+            data.Add(path, true);
+            data.Add(path, false);
+        }
+
+        return data;
     }
 
+    private static string TooManyFields => string.Join('&', Enumerable.Range(0, 1025).Select(i => $"f{i}=x"));
+
     [Theory]
     [MemberData(nameof(AnonymousPostEndpoints))]
-    public async Task A_form_with_an_oversized_key_is_refused_without_an_error(string path) =>
-        await AssertRefusedAsync(path, new string('k', 2049) + "=x");
+    public async Task A_form_with_too_many_fields_is_refused_without_an_error(string path, bool malformedForms) =>
+        await AssertRefusedAsync(path, Form(TooManyFields), malformedForms);
+
+    [Theory]
+    [MemberData(nameof(AnonymousPostEndpoints))]
+    public async Task A_form_with_an_oversized_key_is_refused_without_an_error(string path, bool malformedForms) =>
+        await AssertRefusedAsync(path, Form(new string('k', 2049) + "=x"), malformedForms);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_form_with_an_oversized_value_is_refused_without_an_error(bool malformedForms) =>
+        await AssertRefusedAsync("connect/token", Form("client_id=" + new string('v', (4 * 1024 * 1024) + 1)), malformedForms);
+
+    [Theory]
+    [MemberData(nameof(AnonymousPostEndpoints))]
+    public async Task A_cut_off_multipart_body_is_refused_without_an_error(string path, bool malformedForms) =>
+        await AssertRefusedAsync(path, TruncatedMultipart(), malformedForms);
 
     [Fact]
-    public async Task A_form_with_an_oversized_value_is_refused_without_an_error() =>
-        await AssertRefusedAsync("connect/token", "client_id=" + new string('v', (4 * 1024 * 1024) + 1));
+    public async Task A_malformed_form_is_refused_with_the_protocol_rate_limits_off() =>
+        await AssertRefusedAsync("connect/token", Form(TooManyFields), malformedForms: true, new() { ["JeffOps:RateLimiting:Enabled"] = "false" });
 
-    private static async Task AssertRefusedAsync(string path, string body)
+    [Fact]
+    public async Task A_malformed_form_posted_to_the_login_page_is_refused_without_an_error() =>
+        await AssertRefusedAsync("account/login", Form(TooManyFields), malformedForms: true);
+
+    [Fact]
+    public async Task Malformed_forms_from_one_address_are_rate_limited_too()
     {
         var logs = new LevelledLogs();
-        await using var host = await StartAsync(logs);
-        using var content = new StringContent(body, Encoding.ASCII, "application/x-www-form-urlencoded");
+        await using var host = await StartAsync(logs, malformedForms: false, new() { ["JeffOps:RateLimiting:ProtocolPerAddress:PermitLimit"] = "3" });
 
-        var response = await host.Client.PostAsync(new Uri(path, UriKind.Relative), content, TestContext.Current.CancellationToken);
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 0; i < 5; i++)
+        {
+            using var content = Form(TooManyFields);
+            statuses.Add((await host.Client.PostAsync(new Uri("connect/token", UriKind.Relative), content, TestContext.Current.CancellationToken)).StatusCode);
+        }
 
-        ((int)response.StatusCode).ShouldBeOneOf([400, 413], await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        statuses.ShouldBe([HttpStatusCode.BadRequest, HttpStatusCode.BadRequest, HttpStatusCode.BadRequest, HttpStatusCode.TooManyRequests, HttpStatusCode.TooManyRequests]);
+        logs.Errors.ShouldBeEmpty();
+    }
+
+    private static StringContent Form(string body) => new(body, Encoding.ASCII, "application/x-www-form-urlencoded");
+
+    /// <summary>A multipart body that ends in the middle of its only part: no closing boundary.</summary>
+    private static StringContent TruncatedMultipart()
+    {
+        var content = new StringContent("--cut\r\nContent-Disposition: form-data; name=\"client_id\"\r\n\r\nvalue that never ends", Encoding.ASCII);
+        content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse("multipart/form-data; boundary=cut");
+        return content;
+    }
+
+    private static async Task AssertRefusedAsync(string path, HttpContent content, bool malformedForms, Dictionary<string, string?>? extra = null)
+    {
+        var logs = new LevelledLogs();
+        await using var host = await StartAsync(logs, malformedForms, extra);
+        using (content)
+        {
+            var response = await host.Client.PostAsync(new Uri(path, UriKind.Relative), content, TestContext.Current.CancellationToken);
+
+            response.StatusCode.ShouldBe(HttpStatusCode.BadRequest, await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        }
+
         logs.Errors.ShouldBeEmpty();
         logs.WithException.ShouldBeEmpty();
     }
 
-    private static Task<TokenServerHost> StartAsync(LevelledLogs logs) =>
+    private static Task<TokenServerHost> StartAsync(LevelledLogs logs, bool malformedForms = true, Dictionary<string, string?>? extra = null) =>
         TokenServerHost.StartAsync(
-            new()
+            new Dictionary<string, string?>(extra ?? [])
             {
                 ["JeffOps:TokenServer:Clients:3:ClientId"] = "tv-app",
                 ["JeffOps:TokenServer:Clients:3:DisplayName"] = "TV",
@@ -98,8 +154,8 @@ public sealed class MalformedRequestTests
             {
                 builder.Logging.SetMinimumLevel(LogLevel.Debug);
                 builder.Services.AddSingleton<ILoggerProvider>(logs);
-            });
-
+            },
+            malformedForms: malformedForms);
     /// <summary>Every log row with its level and whether it carries an exception.</summary>
     private sealed class LevelledLogs : ILoggerProvider
     {

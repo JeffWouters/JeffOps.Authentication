@@ -40,6 +40,7 @@ builder.Services.AddAuthentication()
 var app = builder.Build();
 
 app.UseJeffOpsSecurity();
+app.UseJeffOpsMalformedForms();
 app.UseAuthentication();
 app.UseAuthorization();
 app.UseAntiforgery();

@@ -6,14 +6,23 @@ using Microsoft.Extensions.Logging;
 namespace JeffOps.Security.AspNetCore;
 
 /// <summary>
-/// Answers a form that can't be read (over the field, key or value limits, a body over the size limit, broken multipart)
-/// with 400, or the status the server gave it (413), instead of letting it surface as an unhandled exception: a 500 with a
-/// stack trace of several kilobytes in the log for every anonymous request. Logged as one line at Debug, without the
-/// exception.
+/// Reads a form request's form up front and answers one that can't be read (over the field, key or value limits, a body
+/// over the size limit, a body cut off) with 400, or the status the server gave it (413), instead of letting it surface
+/// as an unhandled exception further on: a 500 with a stack trace of several kilobytes in the log for every anonymous
+/// request. Logged as one line at Debug, without the exception. Only the read is guarded; whatever runs after it fails
+/// as it would without this middleware.
 /// </summary>
+/// <remarks>
+/// Not part of <see cref="SecurityServiceCollectionExtensions.UseJeffOpsSecurity"/>: reading the form consumes the body,
+/// so a host that forwards or streams request bodies (a BFF's API proxy, YARP, multipart uploads read section by section)
+/// must not run it in front of those routes.
+/// </remarks>
 public static partial class MalformedFormExtensions
 {
-    /// <summary>Register before anything that reads a form (authentication, antiforgery, endpoints).</summary>
+    /// <summary>
+    /// Register after rate limiting (a malformed request costs a permit) and before anything that reads a form
+    /// (authentication, antiforgery, endpoints).
+    /// </summary>
     public static IApplicationBuilder UseJeffOpsMalformedForms(this IApplicationBuilder app)
     {
         ArgumentNullException.ThrowIfNull(app);
@@ -21,33 +30,62 @@ public static partial class MalformedFormExtensions
         var logger = app.ApplicationServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(MalformedFormExtensions).FullName!);
         return app.Use(async (context, next) =>
         {
-            try
+            if (context.Request.HasFormContentType)
             {
-                await next(context).ConfigureAwait(false);
+                switch (await ReadFormAsync(context).ConfigureAwait(false))
+                {
+                    case Aborted:
+                        Log.Aborted(logger);
+                        return;
+                    case { } status:
+                        Log.Refused(logger, status);
+
+                        // Nothing is written yet: the headers middleware before this one set (security, CORS) stay.
+                        context.Response.StatusCode = status;
+                        context.Response.Headers.CacheControl = "no-store";
+                        return;
+                }
             }
-            catch (Exception exception) when (IsUnreadableForm(context, exception))
-            {
-                var status = exception is BadHttpRequestException { StatusCode: var code } ? code : StatusCodes.Status400BadRequest;
-                Log.Refused(logger, status, exception.GetType().Name);
-                context.Response.Clear();
-                context.Response.StatusCode = status;
-                context.Response.Headers.CacheControl = "no-store";
-            }
+
+            await next(context).ConfigureAwait(false);
         });
     }
 
     /// <summary>
-    /// The request's form failed to read: a form request, an exception form reading throws, and nothing sent yet. Anything
-    /// else stays unhandled.
+    /// Reads the request's form: null when it was read, otherwise the status to refuse it with, or <see cref="Aborted"/>
+    /// when the client went away. The form is kept on the request, so later readers get it without reading the body again.
     /// </summary>
-    internal static bool IsUnreadableForm(HttpContext context, Exception exception) =>
-        exception is InvalidDataException or BadHttpRequestException
-        && !context.Response.HasStarted
-        && context.Request.HasFormContentType;
+    internal static async Task<int?> ReadFormAsync(HttpContext context)
+    {
+        var aborted = context.RequestAborted;
+        try
+        {
+            await context.Request.ReadFormAsync(aborted).ConfigureAwait(false);
+            return null;
+        }
+        catch (Exception exception) when (aborted.IsCancellationRequested && exception is OperationCanceledException or IOException)
+        {
+            return Aborted;
+        }
+        catch (BadHttpRequestException exception)
+        {
+            return exception.StatusCode;
+        }
+        catch (Exception exception) when (exception is InvalidDataException or IOException)
+        {
+            return StatusCodes.Status400BadRequest;
+        }
+    }
+
+    /// <summary>The client went away while its form was read: nothing to answer.</summary>
+    internal const int Aborted = 0;
 
     private static partial class Log
     {
-        [LoggerMessage(EventId = 9401, Level = LogLevel.Debug, Message = "Refused an unreadable form with {Status} ({Reason}).")]
-        public static partial void Refused(ILogger logger, int status, string reason);
+        [LoggerMessage(EventId = 9401, Level = LogLevel.Debug, Message = "Refused an unreadable form with {Status}.")]
+        public static partial void Refused(ILogger logger, int status);
+
+        [LoggerMessage(EventId = 9402, Level = LogLevel.Debug, Message = "The client went away while its form was read.")]
+        public static partial void Aborted(ILogger logger);
     }
 }
