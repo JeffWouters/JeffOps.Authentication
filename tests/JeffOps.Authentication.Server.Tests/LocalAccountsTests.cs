@@ -448,9 +448,9 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task A_client_signs_out_with_the_session_s_id_as_logout_hint_without_the_id_token_in_a_url()
+    public async Task A_logout_hint_never_skips_the_confirmation_but_this_session_s_ID_token_does()
     {
-        // SHELL-8: a form POST with client_id and logout_hint = the session's sid, no id_token_hint anywhere.
+        // Every access token carries the sid and the client_id, so a logout_hint proves nothing; the ID token does.
         var host = await StartAsync();
         await RegisterVerifiedAsync(host, "ada@example.com");
         using var browser = new Browser(host);
@@ -458,29 +458,16 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
         var tokens = await AuthorizeAsync(host, browser, "openid offline_access");
         var sid = new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(tokens.IdToken!).GetClaim("sid").Value;
 
-        HttpRequestMessage SignOut(string hint, string client = TokenServerHost.BffClient) => new(HttpMethod.Post, "connect/endsession")
-        {
-            Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["client_id"] = client, ["logout_hint"] = hint }),
-        };
+        HttpRequestMessage SignOut(Dictionary<string, string> form) => new(HttpMethod.Post, "connect/endsession") { Content = new FormUrlEncodedContent(form) };
 
-        async Task<string> RefreshedAsync(string refreshToken, string because)
-        {
-            var refreshed = await host.RefreshAsync(refreshToken);
-            refreshed.Status.ShouldBe(HttpStatusCode.OK, because);
-            return refreshed.Body.GetProperty("refresh_token").GetString()!;
-        }
+        var hinted = await browser.SendAsync(SignOut(new() { ["client_id"] = TokenServerHost.BffClient, ["logout_hint"] = sid }));
+        hinted.Headers.Location!.OriginalString.ShouldStartWith("/account/logout", customMessage: "the session's own sid from its own client still asks");
+        var refreshed = await host.RefreshAsync(tokens.RefreshToken!);
+        refreshed.Status.ShouldBe(HttpStatusCode.OK, "nobody was signed out");
 
-        (await browser.SendAsync(SignOut("not-this-session"))).Headers.Location!.OriginalString.ShouldStartWith("/account/logout", customMessage: "another session's id proves nothing");
-        var refreshToken = await RefreshedAsync(tokens.RefreshToken!, "another session's id signed nobody out");
-
-        // The sid reaches APIs too: from a client without a grant of this session it proves nothing either.
-        var otherClient = await browser.SendAsync(SignOut(sid, TokenServerHost.ServiceClient));
-        otherClient.Headers.Location?.OriginalString.ShouldStartWith("/account/logout");
-        refreshToken = await RefreshedAsync(refreshToken, "a client without a grant of the session signed nobody out");
-
-        var signedOut = await browser.SendAsync(SignOut(sid));
+        var signedOut = await browser.SendAsync(SignOut(new() { ["client_id"] = TokenServerHost.BffClient, ["id_token_hint"] = tokens.IdToken! }));
         signedOut.Headers.Location!.OriginalString.ShouldNotStartWith("/account/logout");
-        (await host.RefreshAsync(refreshToken)).Error.ShouldBe("invalid_grant");
+        (await host.RefreshAsync(refreshed.Body.GetProperty("refresh_token").GetString()!)).Error.ShouldBe("invalid_grant");
     }
 
     [Fact]
