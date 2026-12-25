@@ -222,8 +222,38 @@ public sealed class RateLimitTests
         }
 
         limiter.TryAcquire(limit, "new", out _).ShouldBeTrue("other limits let it through uncounted");
-        limiter.TryAcquire(limit, "new", out _, refuseWhenFull: true).ShouldBeFalse();
-        limiter.TryAcquire(limit, "p0", out _, refuseWhenFull: true).ShouldBeFalse("a partition already counted still counts");
+        limiter.TryAcquire(limit, "new", out _, refuseWhenFull: true).ShouldBeTrue("limits on what is stored have a table of their own");
+        for (var i = 1; i < RequestRateLimiter.MaxPartitions; i++)
+        {
+            limiter.TryAcquire(limit, $"s{i}", out _, refuseWhenFull: true).ShouldBeTrue();
+        }
+
+        limiter.StoringPartitionCount.ShouldBe(RequestRateLimiter.MaxPartitions);
+        limiter.TryAcquire(limit, "newer", out _, refuseWhenFull: true).ShouldBeFalse();
+        limiter.TryAcquire(limit, "new", out _, refuseWhenFull: true).ShouldBeFalse("a partition already counted still counts");
+    }
+
+    [Fact]
+    public async Task What_a_public_client_stores_from_one_IPv6_site_counts_by_its_48()
+    {
+        await using var host = await TokenServerHost.StartAsync(new()
+        {
+            ["JeffOps:RateLimiting:StoringPerClientAddress:PermitLimit"] = "2",
+            ["JeffOps:TokenServer:Clients:3:ClientId"] = "tv",
+            ["JeffOps:TokenServer:Clients:3:Kind"] = "Public",
+            ["JeffOps:TokenServer:Clients:3:GrantTypes:0"] = "urn:ietf:params:oauth:grant-type:device_code",
+            ["JeffOps:TokenServer:Clients:3:Scopes:0"] = "openid",
+        }, first: AddressFromHeader);
+
+        HttpRequestMessage Device() => new(HttpMethod.Post, "connect/device")
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string> { ["client_id"] = "tv", ["scope"] = "openid" }),
+        };
+
+        (await SendFromAsync(host, "2001:db8:1:1::1", Device())).ShouldBe(HttpStatusCode.OK);
+        (await SendFromAsync(host, "2001:db8:1:2::1", Device())).ShouldBe(HttpStatusCode.OK);
+        (await SendFromAsync(host, "2001:db8:1:3::1", Device())).ShouldBe(HttpStatusCode.TooManyRequests, "another /64 of the same /48");
+        (await SendFromAsync(host, "2001:db8:2::1", Device())).ShouldBe(HttpStatusCode.OK, "another /48");
     }
 
     [Fact]

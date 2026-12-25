@@ -68,7 +68,8 @@ public sealed class RateLimitOptions
     public RateLimit ProtocolPerClientAddress { get; set; } = new(300, TimeSpan.FromMinutes(1));
 
     /// <summary>
-    /// Pushed authorization requests and device authorization requests of one public client from one address, counted before
+    /// Pushed authorization requests and device authorization requests of one public client from one address (an IPv6 caller
+    /// counted by its /48, which one subscriber is often given), counted before
     /// <see cref="StoringPerPublicClient"/> so one caller can't use that up for everyone. Default: 10 a minute.
     /// </summary>
     public RateLimit StoringPerClientAddress { get; set; } = new(10, TimeSpan.FromMinutes(1));
@@ -93,8 +94,10 @@ public sealed class RateLimitOptions
 /// <summary>
 /// Counts requests per partition in fixed windows and says whether one more is allowed. In memory, per instance; bounded:
 /// past <see cref="MaxPartitions"/> live partitions, new ones aren't counted (the per-address limits, of which there are
-/// as many as clients, still apply), except for limits on what requests store, which then refuse. Partitions are held by a
-/// 128-bit hash of their name, so memory is bounded by their count alone. Windows that ended are dropped once a minute.
+/// as many as clients, still apply), except for limits on what requests store, which then refuse. Limits on what requests
+/// store keep their partitions in a table of their own, so the other limits can't fill it and make them refuse everyone.
+/// Partitions are held by a 128-bit hash of their name, so memory is bounded by their count alone. Windows that ended are
+/// dropped once a minute.
 /// </summary>
 public sealed class RequestRateLimiter(TimeProvider time)
 {
@@ -112,8 +115,12 @@ public sealed class RequestRateLimiter(TimeProvider time)
     /// <summary>How many partitions are counted now.</summary>
     public int PartitionCount => _counters.Count;
 
+    /// <summary>How many partitions of limits on what requests store are counted now.</summary>
+    public int StoringPartitionCount => _storing.Count;
+
     // Partitions are kept by a 128-bit hash of their name, so each costs the same whatever the name's length.
     private readonly ConcurrentDictionary<UInt128, Counter> _counters = new();
+    private readonly ConcurrentDictionary<UInt128, Counter> _storing = new();
     private long _nextSweep;
 
     /// <summary>
@@ -126,7 +133,7 @@ public sealed class RequestRateLimiter(TimeProvider time)
     /// <summary>
     /// <see cref="TryAcquire(RateLimit, string, out TimeSpan)"/>, and with <paramref name="refuseWhenFull"/> a new partition
     /// is refused rather than let through uncounted while <see cref="MaxPartitions"/> are counted: for limits on what
-    /// requests make the server store.
+    /// requests make the server store. Those are counted in their own table (<see cref="StoringPartitionCount"/>).
     /// </summary>
     public bool TryAcquire(RateLimit limit, string partition, out TimeSpan retryAfter, bool refuseWhenFull)
     {
@@ -141,16 +148,17 @@ public sealed class RequestRateLimiter(TimeProvider time)
         var now = time.GetUtcNow().UtcTicks;
         Sweep(now);
 
+        var counters = refuseWhenFull ? _storing : _counters;
         var key = KeyOf(partition);
-        if (!_counters.TryGetValue(key, out var counter))
+        if (!counters.TryGetValue(key, out var counter))
         {
-            if (_counters.Count >= MaxPartitions)
+            if (counters.Count >= MaxPartitions)
             {
                 retryAfter = limit.Window;
                 return !refuseWhenFull;
             }
 
-            counter = _counters.GetOrAdd(key, static _ => new Counter());
+            counter = counters.GetOrAdd(key, static _ => new Counter());
         }
 
         lock (counter)
@@ -188,11 +196,14 @@ public sealed class RequestRateLimiter(TimeProvider time)
             return;
         }
 
-        foreach (var entry in _counters)
+        foreach (var counters in new[] { _counters, _storing })
         {
-            if (Volatile.Read(ref entry.Value.EndsAt) <= now)
+            foreach (var entry in counters)
             {
-                _counters.TryRemove(entry);
+                if (Volatile.Read(ref entry.Value.EndsAt) <= now)
+                {
+                    counters.TryRemove(entry);
+                }
             }
         }
     }

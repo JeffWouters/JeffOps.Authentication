@@ -105,9 +105,10 @@ internal static class ProtocolRateLimits
 
                 // What a public client's pushed requests and device codes store, from one address: so one caller can't use up
                 // the client's budget from all addresses (counted once the request is valid, CountStored). Counted even when
-                // the limiter is full (D34).
+                // the limiter is full (D34). An IPv6 caller counts by its /48: a subscriber often has the whole /48, and
+                // 65,536 /64s each with its own share would use up the client's budget all the same.
                 if (client is { Kind: Application.ClientKind.Public } && Stores(context.EndpointType)
-                    && !limiter.TryAcquire(options.StoringPerClientAddress, RateLimitPartitions.For("protocol-storing-client-address", partition + "\n" + address), out wait, refuseWhenFull: true))
+                    && !limiter.TryAcquire(options.StoringPerClientAddress, RateLimitPartitions.For("protocol-storing-client-address", partition + "\n" + ClientAddressPartition.Key(http.HttpContext.Connection.RemoteIpAddress, ipv6Prefix: 48)), out wait, refuseWhenFull: true))
                 {
                     await TooManyAsync(response, wait, "protocol-storing-client-address", options.StoringPerClientAddress).ConfigureAwait(false);
                     context.HandleRequest();
