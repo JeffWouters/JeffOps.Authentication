@@ -289,6 +289,12 @@ internal static class ProtocolEndpoints
     {
         const string Page = "/account/device";
         var code = (await context.AuthenticateAsync(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme).ConfigureAwait(false)).Principal;
+        if (string.IsNullOrEmpty(code?.GetClaim(Claims.ClientId)))
+        {
+            // No code, or one OpenIddict didn't find: its principal is empty then, without a client. Treated as no code.
+            code = null;
+        }
+
         var request = context.GetOpenIddictServerRequest();
         var userCode = request?.UserCode;
 
@@ -299,7 +305,7 @@ internal static class ProtocolEndpoints
                 return Results.Redirect(string.IsNullOrEmpty(userCode) ? Page : $"{Page}?error=invalid_code");
             }
 
-            var clientId = code.GetClaim(Claims.ClientId) ?? string.Empty;
+            var clientId = code.GetClaim(Claims.ClientId)!;
             var application = await applications.FindByClientIdAsync(clientId, context.RequestAborted).ConfigureAwait(false);
             var client = application is null ? null : await applications.GetDisplayNameAsync(application, context.RequestAborted).ConfigureAwait(false);
             var ticket = new DeviceConsentTicket(userCode ?? string.Empty, clientId, client ?? clientId).Serialize();

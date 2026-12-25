@@ -35,7 +35,25 @@ internal static class ProtocolRateLimits
                 }
 
                 var limiter = services.GetRequiredService<RequestRateLimiter>();
-                var clientId = await ClientIdOfAsync(http).ConfigureAwait(false);
+                string? clientId;
+                try
+                {
+                    clientId = await ClientIdOfAsync(http).ConfigureAwait(false);
+                }
+                catch (Exception exception) when (exception is InvalidDataException or BadHttpRequestException)
+                {
+                    // A form over the limits (fields, key or value length, body size) or not a form at all: the client's
+                    // mistake, answered as such. Unhandled, it is a 500 with a stack trace in the log for every request.
+                    var refused = http.HttpContext.Response;
+                    refused.StatusCode = exception is BadHttpRequestException { StatusCode: var status } ? status : StatusCodes.Status400BadRequest;
+                    refused.Headers.CacheControl = "no-store";
+                    await refused.WriteAsJsonAsync(
+                        new Dictionary<string, string> { ["error"] = "invalid_request", ["error_description"] = "The request body can't be read." },
+                        http.HttpContext.RequestAborted).ConfigureAwait(false);
+                    context.HandleRequest();
+                    return;
+                }
+
                 if (limiter.TryAcquire(options.ProtocolPerAddress, RateLimitPartitions.For("protocol-address", http.HttpContext.Connection.RemoteIpAddress?.ToString()), out var wait)
                     && (clientId is null || limiter.TryAcquire(options.ProtocolPerClient, RateLimitPartitions.For("protocol-client", clientId), out wait)))
                 {

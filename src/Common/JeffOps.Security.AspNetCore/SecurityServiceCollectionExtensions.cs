@@ -34,13 +34,15 @@ public static class SecurityServiceCollectionExtensions
 
     /// <summary>
     /// Runs the hardening middleware in the required order: origin lock, forwarded headers (before anything reads the client
-    /// address or scheme), security headers, CORS. Call before authentication.
+    /// address or scheme), security headers, CORS, then unreadable forms answered 400 (<see cref="MalformedFormExtensions"/>).
+    /// Call before authentication.
     /// </summary>
     public static IApplicationBuilder UseJeffOpsSecurity(this IApplicationBuilder app) =>
         app.UseJeffOpsOriginLock()
             .UseJeffOpsForwardedHeaders()
             .UseJeffOpsSecurityHeaders()
-            .UseJeffOpsCors();
+            .UseJeffOpsCors()
+            .UseJeffOpsMalformedForms();
 
     /// <summary>The host's <c>AllowedHosts</c> setting, as host filtering reads it.</summary>
     internal sealed class AllowedHostsOptions
