@@ -1049,6 +1049,43 @@ public sealed class FederationTests
     }
 
     [Fact]
+    public async Task A_silent_failure_answers_with_a_location_the_server_can_send()
+    {
+        var (upstream, downstream, browser, lin, provider) = await SignedInForContextsAsync();
+        await using var _u = upstream;
+        await using var _d = downstream;
+        using var _b = browser;
+        using var stranger = new Browser(downstream);
+
+        // A return URL outside ASCII: raw in a Location header, the server refuses the header and the request fails.
+        var (authorize, _) = AuthorizePath("openid api");
+        var silentReturn = authorize.Replace("state=xyz", "state=café", StringComparison.Ordinal) + "&acr_values=c1&prompt=none&" + SilentSignIn.Parameter + "=1";
+        var (callback, _) = await SilentlyThroughUpstreamAsync(downstream, upstream, stranger, new Uri($"/signin/upstream?returnUrl={Uri.EscapeDataString(silentReturn)}", UriKind.Relative), lin, provider);
+
+        callback.StatusCode.ShouldBe(HttpStatusCode.Redirect);
+        callback.Headers.Location!.OriginalString.ShouldBe(silentReturn.Replace("café", "caf%C3%A9", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_return_url_with_a_control_character_is_no_silent_sign_in()
+    {
+        var (upstream, downstream, browser, _, _) = await SignedInForContextsAsync();
+        await using var _u = upstream;
+        await using var _d = downstream;
+        using var _b = browser;
+        using var stranger = new Browser(downstream);
+
+        // Not local (a browser would drop the tab), so the return URL is the root: an ordinary sign-in, never the silent answer.
+        var (authorize, _) = AuthorizePath("openid api");
+        var tabbed = authorize + "&acr_values=c1&prompt=none&" + SilentSignIn.Parameter + "=1&x=\t";
+        var challenge = await stranger.GetAsync(downstream, $"signin/upstream?returnUrl={Uri.EscapeDataString(tabbed)}");
+
+        challenge.StatusCode.ShouldBe(HttpStatusCode.Redirect);
+        challenge.Headers.Location!.Host.ShouldBe("upstream.test");
+        TokenServerHost.QueryValue(challenge.Headers.Location, "prompt").ShouldBeNull();
+    }
+
+    [Fact]
     public async Task A_provider_error_without_this_browser_s_state_goes_back_to_no_client()
     {
         await using var upstream = await StartUpstreamAsync();

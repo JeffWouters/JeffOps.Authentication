@@ -4,6 +4,7 @@ using JeffOps.Authentication.Infrastructure.Persistence;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace JeffOps.Authentication.Server.Tests;
 
@@ -59,6 +60,37 @@ public sealed class KeyStoreTests
         stored.Count(key => key.Use == KeyUse.Signing).ShouldBe(1);
         stored.Count(key => key.Use == KeyUse.Encryption).ShouldBe(1);
         instances.Select(instance => instance.GetSigningKeys().Single().KeyId).Distinct().ShouldHaveSingleItem();
+    }
+
+    [Fact]
+    public async Task Instances_starting_and_rotating_together_agree_without_an_error()
+    {
+        // The SQL Server lane is where two serializable read-then-insert transactions deadlock; the loser must wait for the
+        // winner's keys, not be chosen as a deadlock victim and logged at Error by EF.
+        var logs = new MalformedRequestTests.LevelledLogs();
+        await using var server = await TokenServerHost.StartAsync(configure: builder =>
+        {
+            builder.Logging.SetMinimumLevel(LogLevel.Debug);
+            builder.Services.AddSingleton<ILoggerProvider>(logs);
+        });
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>().StoredKeys.ExecuteDeleteAsync(TestContext.Current.CancellationToken);
+        }
+
+        var instances = Enumerable.Range(0, 8).Select(_ => ActivatorUtilities.CreateInstance<DatabaseKeyStore>(server.Services)).ToList();
+        var rotations = instances.Select(instance => ActivatorUtilities.CreateInstance<KeyRotationService>(server.Services, instance)).ToList();
+        using var start = new ManualResetEventSlim();
+        await Task.WhenAll(
+            instances.Select(instance => Task.Run(() => { start.Wait(TestContext.Current.CancellationToken); instance.GetEncryptionKeys(); }, TestContext.Current.CancellationToken))
+                .Concat(rotations.Select(rotation => Task.Run(async () => { start.Wait(TestContext.Current.CancellationToken); await rotation.RotateOnceAsync(TestContext.Current.CancellationToken); }, TestContext.Current.CancellationToken)))
+                .Append(Task.Run(start.Set, TestContext.Current.CancellationToken)));
+
+        var stored = await ActiveKeysAsync(server);
+        stored.Count(key => key.Use == KeyUse.Signing).ShouldBe(1);
+        stored.Count(key => key.Use == KeyUse.Encryption).ShouldBe(1);
+        instances.Select(instance => instance.GetSigningKeys().Single().KeyId).Distinct().ShouldHaveSingleItem();
+        logs.Errors.ShouldBeEmpty();
     }
 
     private static async Task<List<StoredKey>> ActiveKeysAsync(TokenServerHost server)

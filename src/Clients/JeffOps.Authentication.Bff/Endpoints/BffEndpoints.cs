@@ -267,7 +267,21 @@ internal static partial class BffEndpoints
             return TypedResults.BadRequest();
         }
 
-        var form = await context.Request.ReadFormAsync(context.RequestAborted).ConfigureAwait(false);
+        // A form over the limits, too large or cut off: the sender's mistake, not a 500 with a stack trace in the log.
+        IFormCollection form;
+        try
+        {
+            form = await context.Request.ReadFormAsync(context.RequestAborted).ConfigureAwait(false);
+        }
+        catch (BadHttpRequestException exception)
+        {
+            return TypedResults.StatusCode(exception.StatusCode);
+        }
+        catch (Exception exception) when (exception is InvalidDataException or IOException && !context.RequestAborted.IsCancellationRequested)
+        {
+            return TypedResults.BadRequest();
+        }
+
         var logoutToken = form["logout_token"].ToString();
         if (string.IsNullOrEmpty(logoutToken))
         {

@@ -29,6 +29,7 @@
     <ProjectReference Include="..\..\src\Clients\JeffOps.Authentication.Bff\JeffOps.Authentication.Bff.csproj" />
     <ProjectReference Include="..\..\src\Clients\JeffOps.Authentication.Bff.Yarp\JeffOps.Authentication.Bff.Yarp.csproj" />
     <ProjectReference Include="..\..\src\Clients\JeffOps.Authentication.Client\JeffOps.Authentication.Client.csproj" />
+    <ProjectReference Include="..\..\src\Common\JeffOps.Security.AspNetCore\JeffOps.Security.AspNetCore.csproj" />
   </ItemGroup>
 
   <ItemGroup>

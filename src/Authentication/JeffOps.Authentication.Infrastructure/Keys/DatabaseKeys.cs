@@ -191,11 +191,21 @@ public sealed partial class DatabaseKeyStore(
 
 /// <summary>
 /// Runs a read-then-write of the key table in a serializable transaction, so two instances can't both see "no key" and
-/// both create one: the second waits or fails, and runs again on what the first wrote.
+/// both create one: the second waits or fails, and runs again on what the first wrote. On SQL Server the transaction first
+/// takes an exclusive application lock: two serializable read-then-insert transactions would otherwise both hold the range
+/// lock and deadlock on the insert, and EF logs the victim's failed command at Error before the retry. With the lock the
+/// second instance waits and then reads the first one's keys.
 /// </summary>
 internal static class KeyTransaction
 {
     private const int MaxTries = 5;
+    private const string SqlServer = "Microsoft.EntityFrameworkCore.SqlServer";
+
+    // Owned by the transaction, so commit or rollback releases it. The wait stays under the default 30 s command timeout.
+    private const string TakeLock =
+        "DECLARE @result int; " +
+        "EXEC @result = sp_getapplock @Resource = N'JeffOps.Authentication.TokenKeys', @LockMode = N'Exclusive', @LockOwner = N'Transaction', @LockTimeout = 25000; " +
+        "IF @result < 0 THROW 51000, N'Timed out waiting for the token key lock.', 1;";
 
     public static T Run<T>(AuthenticationDbContext db, Func<T> work)
     {
@@ -208,6 +218,11 @@ internal static class KeyTransaction
                 {
                     db.ChangeTracker.Clear();
                     using var transaction = db.Database.BeginTransaction(System.Data.IsolationLevel.Serializable);
+                    if (db.Database.ProviderName == SqlServer)
+                    {
+                        db.Database.ExecuteSqlRaw(TakeLock);
+                    }
+
                     var result = work();
                     transaction.Commit();
                     return result;
@@ -231,6 +246,11 @@ internal static class KeyTransaction
                 {
                     db.ChangeTracker.Clear();
                     await using var transaction = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, ct).ConfigureAwait(false);
+                    if (db.Database.ProviderName == SqlServer)
+                    {
+                        await db.Database.ExecuteSqlRawAsync(TakeLock, ct).ConfigureAwait(false);
+                    }
+
                     var result = await work().ConfigureAwait(false);
                     await transaction.CommitAsync(ct).ConfigureAwait(false);
                     return result;

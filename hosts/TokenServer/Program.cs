@@ -37,9 +37,16 @@ builder.Services.AddAuthentication()
         options.SlidingExpiration = false;
     });
 
+// Per-client-address throttling of everything but the health probe, before anything reads a request body: requests refused as
+// malformed (UseJeffOpsMalformedForms) cost a permit too.
+var permitsPerMinute = builder.Configuration.GetValue("Host:RateLimit:PermitsPerMinute", 120);
+builder.Services.AddJeffOpsAddressRateLimiter(permitsPerMinute, "/health");
+
 var app = builder.Build();
 
 app.UseJeffOpsSecurity();
+app.UseRateLimiter();
+app.UseJeffOpsMalformedForms(options => options.RefuseMultipart = true);
 app.UseAuthentication();
 app.UseAuthorization();
 app.UseAntiforgery();

@@ -20,6 +20,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.TestHost;
 using JeffOps.Authentication.Persistence.SqlServer;
 using JeffOps.Authentication.Tests.Shared;
+using JeffOps.Security.AspNetCore;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -74,7 +75,10 @@ internal sealed class TokenServerHost : IAsyncDisposable
         string environment = "Testing",
         Action<WebApplicationBuilder>? configure = null,
         bool cookieSignIn = false,
-        Action<WebApplication>? map = null)
+        Action<WebApplication>? map = null,
+        bool malformedForms = true,
+        Action<WebApplication>? first = null,
+        bool refuseMultipart = true)
     {
         var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
         var tenants = new FakeTenantDirectory();
@@ -85,7 +89,7 @@ internal sealed class TokenServerHost : IAsyncDisposable
             : TestDatabase.SqliteFile("auth");
         try
         {
-            return await StartAsync(connectionString, time, tenants, overrides, environment, configure, cookieSignIn, map);
+            return await StartAsync(connectionString, time, tenants, overrides, environment, configure, cookieSignIn, map, malformedForms, first, refuseMultipart);
         }
         catch
         {
@@ -103,7 +107,10 @@ internal sealed class TokenServerHost : IAsyncDisposable
         string environment,
         Action<WebApplicationBuilder>? configure,
         bool cookieSignIn,
-        Action<WebApplication>? map)
+        Action<WebApplication>? map,
+        bool malformedForms,
+        Action<WebApplication>? first,
+        bool refuseMultipart)
     {
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { EnvironmentName = environment });
         builder.WebHost.UseTestServer();
@@ -158,6 +165,15 @@ internal sealed class TokenServerHost : IAsyncDisposable
             // WAL: no journal file created and deleted per transaction (which virus scanners on Windows lock, failing a run
             // with "database is locked"), and readers never block the writer.
             await database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL;", TestContext.Current.CancellationToken);
+        }
+
+        // Middleware a test puts in front of everything (a path base, a host's global rate limiter).
+        first?.Invoke(app);
+
+        // Where Authn's host has it: before anything reads a form. Off for tests of the token server's own handling.
+        if (malformedForms)
+        {
+            app.UseJeffOpsMalformedForms(options => options.RefuseMultipart = refuseMultipart);
         }
 
         app.UseAuthentication();

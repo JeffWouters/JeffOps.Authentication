@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace JeffOps.Authentication.Abstractions.Http;
 
 /// <summary>
@@ -17,6 +19,37 @@ public static class LocalRedirect
         && (url.Length == 1 || (url[1] != '/' && url[1] != '\\'))
         && !url.Any(char.IsControl);
 
-    /// <summary><paramref name="url"/> when it is local, otherwise <c>/</c>.</summary>
-    public static string OrRoot(string? url) => IsLocal(url) ? url! : "/";
+    /// <summary>
+    /// <paramref name="url"/> when it is local, otherwise <c>/</c>. Characters outside ASCII are percent-encoded (UTF-8), so
+    /// the result can go into a Location header as it is: <c>/café</c> becomes <c>/caf%C3%A9</c>, the same page. Raw, the
+    /// server refuses the header and the request fails with an unhandled exception.
+    /// </summary>
+    public static string OrRoot(string? url) => IsLocal(url) ? EncodeNonAscii(url!) : "/";
+
+    private static string EncodeNonAscii(string url)
+    {
+        if (Ascii.IsValid(url))
+        {
+            return url;
+        }
+
+        var encoded = new StringBuilder(url.Length + 16);
+        Span<byte> bytes = stackalloc byte[4];
+        foreach (var rune in url.EnumerateRunes())
+        {
+            if (rune.IsAscii)
+            {
+                encoded.Append((char)rune.Value);
+                continue;
+            }
+
+            var length = rune.EncodeToUtf8(bytes);
+            foreach (var value in bytes[..length])
+            {
+                encoded.Append('%').Append(value.ToString("X2", System.Globalization.CultureInfo.InvariantCulture));
+            }
+        }
+
+        return encoded.ToString();
+    }
 }

@@ -306,7 +306,7 @@ internal static class InvitationPages
         {
             if (await SignedInAccountAsync(context).ConfigureAwait(false) is null)
             {
-                return Results.Challenge(new AuthenticationProperties { RedirectUri = context.Request.Path }, [SignInScheme(context)]);
+                return Results.Challenge(new AuthenticationProperties { RedirectUri = (context.Request.PathBase + context.Request.Path).ToUriComponent() }, [SignInScheme(context)]);
             }
 
             var found = await preview.HandleAsync(new PreviewInvitationQuery(token), context.RequestAborted).ConfigureAwait(false);
@@ -336,7 +336,7 @@ internal static class InvitationPages
 
             if (await SignedInAccountAsync(context).ConfigureAwait(false) is not { } account)
             {
-                return Results.Challenge(new AuthenticationProperties { RedirectUri = context.Request.Path }, [SignInScheme(context)]);
+                return Results.Challenge(new AuthenticationProperties { RedirectUri = (context.Request.PathBase + context.Request.Path).ToUriComponent() }, [SignInScheme(context)]);
             }
 
             var accepted = await accept.HandleAsync(new AcceptInvitationCommand(account, token), context.RequestAborted).ConfigureAwait(false);

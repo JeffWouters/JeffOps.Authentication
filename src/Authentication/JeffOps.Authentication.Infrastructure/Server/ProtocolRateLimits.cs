@@ -29,34 +29,99 @@ internal static class ProtocolRateLimits
 
                 var services = http.HttpContext.RequestServices;
                 var options = services.GetRequiredService<IOptions<RateLimitOptions>>().Value;
-                if (!options.Enabled)
-                {
-                    return;
-                }
-
                 var limiter = services.GetRequiredService<RequestRateLimiter>();
-                var clientId = await ClientIdOfAsync(http).ConfigureAwait(false);
-                if (limiter.TryAcquire(options.ProtocolPerAddress, RateLimitPartitions.For("protocol-address", http.HttpContext.Connection.RemoteIpAddress?.ToString()), out var wait)
-                    && (clientId is null || limiter.TryAcquire(options.ProtocolPerClient, RateLimitPartitions.For("protocol-client", clientId), out wait)))
+                var response = http.HttpContext.Response;
+
+                // The address first, before the body is read: a malformed request costs a permit like any other.
+                var wait = TimeSpan.Zero;
+                if (options.Enabled && !limiter.TryAcquire(options.ProtocolPerAddress, RateLimitPartitions.For("protocol-address", ClientAddressPartition.Key(http.HttpContext.Connection.RemoteIpAddress)), out wait))
+                {
+                    await TooManyAsync(response, wait).ConfigureAwait(false);
+                    context.HandleRequest();
+                    return;
+                }
+
+                // A form that can't be read (over the field, key or value limits, too large, cut off) is the client's
+                // mistake, answered as such, with the limits on or off. Unhandled, it is a 500 with a stack trace in the
+                // log for every request.
+                var (form, unreadable) = await ReadFormAsync(http).ConfigureAwait(false);
+                if (unreadable == Aborted)
+                {
+                    // The client went away mid-body: nothing to answer, nothing to log.
+                    context.HandleRequest();
+                    return;
+                }
+
+                if (unreadable is { } status)
+                {
+                    response.StatusCode = status;
+                    response.Headers.CacheControl = "no-store";
+                    await response.WriteAsJsonAsync(
+                        new Dictionary<string, string> { ["error"] = "invalid_request", ["error_description"] = "The request body can't be read." },
+                        http.HttpContext.RequestAborted).ConfigureAwait(false);
+                    context.HandleRequest();
+                    return;
+                }
+
+                if (!options.Enabled
+                    || ClientIdOf(http, form) is not { } clientId
+                    || limiter.TryAcquire(options.ProtocolPerClient, RateLimitPartitions.For("protocol-client", clientId), out wait))
                 {
                     return;
                 }
 
-                var response = http.HttpContext.Response;
-                response.StatusCode = StatusCodes.Status429TooManyRequests;
-                response.Headers.RetryAfter = Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
-                response.Headers.CacheControl = "no-store";
-                await response.WriteAsJsonAsync(
-                    new Dictionary<string, string> { ["error"] = "temporarily_unavailable", ["error_description"] = "Too many requests. Try again later." },
-                    http.HttpContext.RequestAborted).ConfigureAwait(false);
+                await TooManyAsync(response, wait).ConfigureAwait(false);
                 context.HandleRequest();
             })
             // Once the endpoint is known, before anything reads the request.
             .SetOrder(OpenIddictServerHandlers.InferEndpointType.Descriptor.Order + 500)
             .SetType(OpenIddictServerHandlerType.Custom));
 
+    private const int Aborted = 0;
+
+    private static Task TooManyAsync(HttpResponse response, TimeSpan wait)
+    {
+        response.StatusCode = StatusCodes.Status429TooManyRequests;
+        response.Headers.RetryAfter = Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
+        response.Headers.CacheControl = "no-store";
+        return response.WriteAsJsonAsync(
+            new Dictionary<string, string> { ["error"] = "temporarily_unavailable", ["error_description"] = "Too many requests. Try again later." },
+            response.HttpContext.RequestAborted);
+    }
+
+    /// <summary>
+    /// The request's form, or the status to refuse it with when it can't be read (<see cref="Aborted"/>: the client went
+    /// away). Only the read itself is guarded: an <see cref="IOException"/> here is a body cut off (a truncated multipart),
+    /// not a failure elsewhere.
+    /// </summary>
+    private static async ValueTask<(IFormCollection? Form, int? Unreadable)> ReadFormAsync(HttpRequest http)
+    {
+        if (!http.HasFormContentType)
+        {
+            return (null, null);
+        }
+
+        var aborted = http.HttpContext.RequestAborted;
+        try
+        {
+            return (await http.ReadFormAsync(aborted).ConfigureAwait(false), null);
+        }
+        catch (Exception exception) when (aborted.IsCancellationRequested && exception is OperationCanceledException or IOException)
+        {
+            return (null, Aborted);
+        }
+        catch (BadHttpRequestException exception)
+        {
+            return (null, exception.StatusCode);
+        }
+        catch (Exception exception) when (exception is InvalidDataException or IOException)
+        {
+            return (null, StatusCodes.Status400BadRequest);
+        }
+    }
+
     /// <summary>The client the request names: HTTP Basic credentials, or <c>client_id</c> in the form or query.</summary>
-    private static async ValueTask<string?> ClientIdOfAsync(HttpRequest http)
+    private static string? ClientIdOf(HttpRequest http, IFormCollection? form)
     {
         if (AuthenticationHeaderValue.TryParse(http.Headers.Authorization, out var header)
             && string.Equals(header.Scheme, "Basic", StringComparison.OrdinalIgnoreCase) && header.Parameter is { Length: > 0 and < 1024 } basic)
@@ -76,9 +141,7 @@ internal static class ProtocolRateLimits
             }
         }
 
-        var clientId = http.HasFormContentType
-            ? (await http.ReadFormAsync(http.HttpContext.RequestAborted).ConfigureAwait(false))["client_id"].ToString()
-            : http.Query["client_id"].ToString();
+        var clientId = form is not null ? form["client_id"].ToString() : http.Query["client_id"].ToString();
         return string.IsNullOrEmpty(clientId) ? null : clientId;
     }
 }
