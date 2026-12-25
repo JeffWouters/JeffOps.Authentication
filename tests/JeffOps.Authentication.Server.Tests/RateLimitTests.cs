@@ -330,6 +330,22 @@ public sealed class RateLimitTests
         }));
 
     [Fact]
+    public async Task Protocol_requests_from_one_IPv6_site_count_by_its_48()
+    {
+        await using var host = await TokenServerHost.StartAsync(new()
+        {
+            ["JeffOps:RateLimiting:ProtocolPerAddress:PermitLimit"] = "2",
+        }, first: AddressFromHeader);
+
+        HttpRequestMessage Request() => Token(new() { ["grant_type"] = "client_credentials", ["client_id"] = TokenServerHost.ServiceClient, ["client_secret"] = TokenServerHost.ServiceSecret });
+
+        (await SendFromAsync(host, "2001:db8:1:1::1", Request())).ShouldBe(HttpStatusCode.OK);
+        (await SendFromAsync(host, "2001:db8:1:2::1", Request())).ShouldBe(HttpStatusCode.OK);
+        (await SendFromAsync(host, "2001:db8:1:3::1", Request())).ShouldBe(HttpStatusCode.TooManyRequests, "another /64 of the same /48");
+        (await SendFromAsync(host, "2001:db8:2::1", Request())).ShouldBe(HttpStatusCode.OK, "another /48");
+    }
+
+    [Fact]
     public async Task Discovery_isn_t_limited_and_the_limits_can_be_turned_off()
     {
         await using var host = await TokenServerHost.StartAsync(new()

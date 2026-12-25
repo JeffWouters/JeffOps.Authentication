@@ -34,9 +34,10 @@ internal static class ProtocolRateLimits
                 var limiter = services.GetRequiredService<RequestRateLimiter>();
                 var response = http.HttpContext.Response;
 
-                // The address first, before the body is read: a malformed request costs a permit like any other.
+                // The address first, before the body is read: a malformed request costs a permit like any other. An IPv6
+                // caller counts by its /48 here (one subscriber often has the whole /48); per client it counts by its /64.
                 var wait = TimeSpan.Zero;
-                if (options.Enabled && !limiter.TryAcquire(options.ProtocolPerAddress, RateLimitPartitions.For("protocol-address", ClientAddressPartition.Key(http.HttpContext.Connection.RemoteIpAddress)), out wait))
+                if (options.Enabled && !limiter.TryAcquire(options.ProtocolPerAddress, RateLimitPartitions.For("protocol-address", ClientAddressPartition.Key(http.HttpContext.Connection.RemoteIpAddress, ipv6Prefix: 48)), out wait))
                 {
                     await TooManyAsync(response, wait, "protocol-address", options.ProtocolPerAddress).ConfigureAwait(false);
                     context.HandleRequest();

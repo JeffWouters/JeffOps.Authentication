@@ -55,7 +55,10 @@ public sealed class RateLimitOptions
     /// <summary>Requests that send mail to one email address. Default: 5 an hour.</summary>
     public RateLimit MailPerRecipient { get; set; } = new(5, TimeSpan.FromHours(1));
 
-    /// <summary>Protocol requests (authorize, token, PAR, device, introspection, revocation, …) from one address. Default: 600 a minute.</summary>
+    /// <summary>
+    /// Protocol requests (authorize, token, PAR, device, introspection, revocation, …) from one address, an IPv6 caller counted
+    /// by its /48. Default: 600 a minute.
+    /// </summary>
     public RateLimit ProtocolPerAddress { get; set; } = new(600, TimeSpan.FromMinutes(1));
 
     /// <summary>Protocol requests of one confidential client, counted once its credentials are verified. Default: 3,000 a minute.</summary>
