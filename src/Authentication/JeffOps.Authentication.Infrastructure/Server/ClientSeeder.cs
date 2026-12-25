@@ -69,7 +69,8 @@ internal sealed partial class AuthenticationStartup(IServiceProvider services, I
         }
 
         // Replicas starting together seed the same scopes and clients: the one that loses a write (OpenIddict's concurrency
-        // check, or a unique index on a row the other created) reads again and seeds on what the other wrote (AUTHN-13).
+        // check, its "already exists" validation, or a unique index on a row the other created) reads again and seeds on what
+        // the other wrote (AUTHN-13). A real configuration error fails the same way each time: the last attempt throws it.
         for (var attempt = 1; ; attempt++)
         {
             try
@@ -86,7 +87,7 @@ internal sealed partial class AuthenticationStartup(IServiceProvider services, I
     }
 
     internal static bool IsConcurrentWrite(Exception exception) =>
-        exception is OpenIddictExceptions.ConcurrencyException or DbUpdateException
+        exception is OpenIddictExceptions.ConcurrencyException or OpenIddictExceptions.ValidationException or DbUpdateException
         || (exception.InnerException is { } inner && IsConcurrentWrite(inner));
 
     [LoggerMessage(EventId = 8808, Level = LogLevel.Information, Message = "Another instance seeded scopes or clients at the same moment (attempt {Attempt}); seeding again.")]
