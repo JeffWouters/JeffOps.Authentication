@@ -31,7 +31,7 @@ public static class UpstreamIdentity
     /// <summary>Claim types a client can't receive from upstream: they belong to this server's tokens.</summary>
     private static readonly HashSet<string> Protocol = new(StringComparer.Ordinal)
     {
-        "iss", "aud", "exp", "nbf", "iat", "jti", "azp", "client_id", "scope", "cnf", "oi_au_id", "oi_tkn_id", "acr",
+        "iss", "aud", "exp", "nbf", "iat", "jti", "azp", "client_id", "scope", "cnf", "oi_au_id", "oi_tkn_id", "acr", EmailVerifiedClaim.Type,
         ProviderClaim, IssuerClaim, SubjectClaim,
     };
 

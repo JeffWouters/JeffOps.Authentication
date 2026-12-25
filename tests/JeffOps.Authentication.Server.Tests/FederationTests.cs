@@ -268,8 +268,8 @@ public sealed class FederationTests
         {
             ["JeffOps:TokenServer:Federation:OpenRegistration"] = "true",
             ["JeffOps:TokenServer:Clients:0:ForwardUpstreamIdentity"] = "true",
-            ["JeffOps:TokenServer:Clients:0:UpstreamClaims:0"] = "email_verified",
-        });
+            ["JeffOps:TokenServer:Clients:0:UpstreamClaims:0"] = "roles",
+        }, configure: Reporting(new ReportedRoles { Value = "Reader" }));
         var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
         using var browser = new Browser(downstream);
 
@@ -282,12 +282,13 @@ public sealed class FederationTests
         tokens.Claims("idp").ShouldBe(["upstream"]);
         tokens.Claims("idp_iss").ShouldBe(["https://upstream.test"]);
         tokens.Claims("idp_sub").ShouldBe([upstreamAccount.Id.ToString()]);
-        tokens.Claims("email_verified").ShouldBe(["true"]);
+        tokens.Claims("roles").ShouldBe(["Reader"]);
+        tokens.Claims("email_verified").ShouldBe(["true"], "this server's own claim, from the account");
         new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(tokens.IdToken!).Claims.ShouldNotContain(claim => claim.Type.StartsWith("idp", StringComparison.Ordinal), "access tokens only");
 
         var refreshed = await downstream.RefreshAsync(tokens.RefreshToken!);
         refreshed.Claims("idp_sub").ShouldBe([upstreamAccount.Id.ToString()]);
-        refreshed.Claims("email_verified").ShouldBe(["true"]);
+        refreshed.Claims("roles").ShouldBe(["Reader"]);
     }
 
     [Fact]
@@ -463,7 +464,7 @@ public sealed class FederationTests
         var code = await browser.GetAsync(downstream, callback.Headers.Location!.OriginalString);
         var tokens = await RedeemAsync(downstream, code.Headers.Location!, verifier);
 
-        tokens.Access.Claims.ShouldNotContain(claim => claim.Type == "idp" || claim.Type == "idp_iss" || claim.Type == "idp_sub" || claim.Type == "email_verified");
+        tokens.Access.Claims.ShouldNotContain(claim => claim.Type == "idp" || claim.Type == "idp_iss" || claim.Type == "idp_sub");
     }
 
     [Fact]

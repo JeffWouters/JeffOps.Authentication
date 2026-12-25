@@ -617,9 +617,12 @@ Upstream dependency failure → `server_error` (5xx), **not** `invalid_grant`, s
   - Only sign-ins through providers configured on this server count: never a provider a tenant registered (its issuer and
     claims are the tenant's to choose), never a local account.
   - Access tokens only, never ID tokens. `idp` comes with anything forwarded. This server's own claim types (`sub`, `tid`,
-    `email`, `amr`, `sid`, …) can't be listed; startup fails if they are.
+    `email`, `email_verified`, `amr`, `sid`, …) can't be listed; startup fails if they are. Every token for a user carries
+    `email_verified` next to `email` (AUTHN-18); products never authorize or match accounts on an e-mail address.
   - The sign-in cookie keeps them under a private prefix (`jeffops:upstream:`), only what the client in the return URL lists.
     A refresh keeps what the stored grant carries, within the client's settings at that moment.
+    At each provider session check the provider's new ID token replaces the values of the claims it puts in every ID token
+    (`IdentityTokenClaims`; Entra: `wids`, `groups`, `roles`, `acct`), so a withdrawn role is gone within one interval (AUTHN-5).
   - Each forwarding is audited (`session.upstream_identity_forwarded`, with provider, issuer, subject and claim types).
 
 ---

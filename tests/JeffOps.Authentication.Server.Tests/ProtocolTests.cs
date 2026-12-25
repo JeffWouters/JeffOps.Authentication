@@ -82,6 +82,20 @@ public sealed class ClientCredentialsTests
 
 public sealed class AuthorizationCodeTests
 {
+    [Theory]
+    [InlineData(true, "true")]
+    [InlineData(false, "false")]
+    public async Task Tokens_say_whether_the_e_mail_address_was_verified(bool verified, string expected)
+    {
+        await using var server = await TokenServerHost.StartAsync();
+        var account = await server.CreateAccountAsync(emailVerified: verified);
+
+        var tokens = await server.SignInAsync(account.Id);
+        tokens.Claims("email").ShouldBe(["ada@example.com"]);
+        tokens.Claims("email_verified").ShouldBe([expected]);
+        (await server.RefreshAsync(tokens.RefreshToken!)).Claims("email_verified").ShouldBe([expected]);
+    }
+
     [Fact]
     public async Task Without_a_sign_in_the_user_is_sent_to_the_login_page_and_back()
     {

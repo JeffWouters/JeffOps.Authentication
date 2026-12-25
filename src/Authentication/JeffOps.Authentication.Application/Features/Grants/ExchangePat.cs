@@ -69,6 +69,7 @@ public sealed class ExchangePatHandler(
         {
             new(names.Subject, account.Id.ToString()),
             new(names.Email, account.Email),
+            new(EmailVerifiedClaim.Type, EmailVerifiedClaim.Value(account.EmailVerified), ClaimValueTypes.Boolean),
             new(names.CredentialType, PatCredential),
             new(PatIdClaim, pat.Id.ToString()),
             new(names.AuthenticationTime, now.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64),

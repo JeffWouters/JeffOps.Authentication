@@ -20,6 +20,9 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
   `signin/{provider}`, `account/login/discover` and
   `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256: 400, or at `connect/authorize`
   an `invalid_request` error for the client.
+- **`email_verified` in every user token** (AUTHN-18): access tokens (sessions, personal access tokens, impersonation
+  and tenant switch) carry `email_verified` next to `email`, ID tokens with the `email` scope too. `email_verified` is
+  this server's own claim now: **breaking** for a client listing it in `UpstreamClaims` (startup fails).
 - **Provider refresh tokens go at sign-out** (AUTHN-6): signing out of a session deletes the provider's refresh token
   kept for it at once, not at the next maintenance pass. It is kept for the longest client session lifetime.
 - **Upstream roles and groups follow the provider** (AUTHN-5): at each session check the provider's new ID token gives
