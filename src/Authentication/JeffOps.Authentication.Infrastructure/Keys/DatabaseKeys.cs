@@ -26,11 +26,23 @@ public sealed class SigningKeyOptions
     /// <summary>How old the signing key may get before a successor is created. Default: 30 days.</summary>
     public TimeSpan RotationInterval { get; set; } = TimeSpan.FromDays(30);
 
-    /// <summary>How long a replaced key stays published after it stopped signing; must exceed the longest token lifetime.</summary>
+    /// <summary>
+    /// How long a replaced key stays published after it stopped signing, and how long a replaced encryption key still decrypts
+    /// after it stopped encrypting; must exceed the longest token lifetime (refresh tokens: the longest session lifetime).
+    /// </summary>
     public TimeSpan Overlap { get; set; } = TimeSpan.FromDays(7);
 
-    /// <summary>How long a new key is published before it signs, so resource services have fetched it.</summary>
+    /// <summary>
+    /// How long a new key is published before it signs, so resource services have fetched it; and how long a new encryption
+    /// key only decrypts before it encrypts, so every instance has loaded it (must exceed <see cref="CheckInterval"/>).
+    /// </summary>
     public TimeSpan ActivationDelay { get; set; } = TimeSpan.FromDays(1);
+
+    /// <summary>
+    /// How old the encryption key (refresh tokens and codes) may get before a successor is created. Default: 90 days. Rotates
+    /// while <see cref="RotationEnabled"/>, also while another provider signs (AUTHN-11).
+    /// </summary>
+    public TimeSpan EncryptionRotationInterval { get; set; } = TimeSpan.FromDays(90);
 
     /// <summary>How often the rotation service checks whether a key is due for creation, retirement or activation. Default: 1 hour.</summary>
     public TimeSpan CheckInterval { get; set; } = TimeSpan.FromHours(1);
@@ -38,7 +50,7 @@ public sealed class SigningKeyOptions
 
 /// <summary>
 /// Token keys kept in the database, private keys protected with Data Protection. Signing keys rotate
-/// (<see cref="KeyRotationService"/>); the encryption key (for refresh tokens and codes) is created once. Loads lazily and
+/// (<see cref="KeyRotationService"/>), and so does the encryption key (for refresh tokens and codes; AUTHN-11). Loads lazily and
 /// creates the first keys itself, so a fresh database works without setup: in a serializable transaction, so replicas
 /// starting together agree on one key of each kind. A key this instance can't decrypt is skipped, never retired (another
 /// instance, with the right key ring, may be using it); when none can be decrypted, loading fails. While another provider
@@ -57,7 +69,7 @@ public sealed partial class DatabaseKeyStore(
     private readonly IDataProtector _protector = dataProtection.CreateProtector(Purpose);
     private readonly Lock _gate = new();
     private Snapshot? _snapshot;
-    private string? _announcedSigner;
+    private string? _announced;
     private bool? _signs;
 
     /// <inheritdoc />
@@ -67,10 +79,15 @@ public sealed partial class DatabaseKeyStore(
     public IReadOnlyList<SigningKey> GetSigningKeys() => Current().Signing;
 
     /// <summary>
-    /// The keys that encrypt the tokens the server reads back itself (refresh tokens and codes), newest first. Created on
-    /// first use and not rotated.
+    /// The keys of the tokens the server reads back itself (refresh tokens and codes): the one that encrypts now first, the
+    /// others only decrypt. A new key encrypts once its activation time has passed, so every instance can read what it encrypts.
     /// </summary>
-    public IReadOnlyList<RSA> GetEncryptionKeys() => Current().Encryption;
+    public IReadOnlyList<RSA> GetEncryptionKeys()
+    {
+        var keys = Current().Encryption;
+        var active = Active(keys, time.GetUtcNow());
+        return active is null ? [] : [.. keys.Where(key => key != active).Prepend(active).Select(key => key.Key)];
+    }
 
     /// <summary>
     /// Whether the database signs tokens: no other signing key provider is registered. Asked once, when the keys are first
@@ -93,23 +110,26 @@ public sealed partial class DatabaseKeyStore(
         Volatile.Read(ref _snapshot) is { } snapshot && snapshot.KeyIds.SetEquals(activeKeyIds);
 
     /// <summary>
-    /// Notifies listeners when the key that should sign now differs from the one last announced: a pending key's activation
-    /// time has passed. Nothing in storage changes then, so only the clock can tell.
+    /// Notifies listeners when the key that should sign or encrypt now differs from the one last announced: a pending key's
+    /// activation time has passed. Nothing in storage changes then, so only the clock can tell.
     /// </summary>
     public void NotifyIfSignerChanged()
     {
-        var signer = CurrentSigner(GetSigningKeys(), time.GetUtcNow());
-        if (signer == Volatile.Read(ref _announcedSigner))
+        var current = Announcement(Current(), time.GetUtcNow());
+        if (current == Volatile.Read(ref _announced))
         {
             return;
         }
 
-        Volatile.Write(ref _announcedSigner, signer);
+        Volatile.Write(ref _announced, current);
         KeysChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    private static string? CurrentSigner(IReadOnlyList<SigningKey> newestFirst, DateTimeOffset now) =>
-        (newestFirst.FirstOrDefault(key => key.ActivatesAt <= now) ?? newestFirst.LastOrDefault())?.KeyId;
+    private static string Announcement(Snapshot snapshot, DateTimeOffset now) =>
+        $"{(snapshot.Signing.FirstOrDefault(key => key.ActivatesAt <= now) ?? snapshot.Signing.LastOrDefault())?.KeyId}|{Active(snapshot.Encryption, now)?.KeyId}";
+
+    private static EncryptionKey? Active(IReadOnlyList<EncryptionKey> newestFirst, DateTimeOffset now) =>
+        newestFirst.FirstOrDefault(key => key.ActivatesAt <= now) ?? newestFirst.LastOrDefault();
 
     internal StoredKey CreateKey(KeyUse use, DateTimeOffset now, TimeSpan activationDelay)
     {
@@ -143,9 +163,9 @@ public sealed partial class DatabaseKeyStore(
 
             var snapshot = new Snapshot(
                 [.. signing.OrderByDescending(pair => pair.Stored.CreatedAt).Select(pair => new SigningKey(pair.Stored.KeyId, pair.Key, pair.Stored.ActivatesAt))],
-                [.. encryption.OrderByDescending(pair => pair.Stored.CreatedAt).Select(pair => pair.Key)],
+                [.. encryption.OrderByDescending(pair => pair.Stored.CreatedAt).Select(pair => new EncryptionKey(pair.Stored.KeyId, pair.Key, pair.Stored.ActivatesAt))],
                 stored.Select(key => key.KeyId).Concat(signing.Concat(encryption).Select(pair => pair.Stored.KeyId)).ToHashSet(StringComparer.Ordinal));
-            Volatile.Write(ref _announcedSigner, CurrentSigner(snapshot.Signing, now));
+            Volatile.Write(ref _announced, Announcement(snapshot, now));
 
             // Published whole and at once: a reader sees the old keys or the new ones, never none.
             Volatile.Write(ref _snapshot, snapshot);
@@ -153,7 +173,9 @@ public sealed partial class DatabaseKeyStore(
         }
     }
 
-    private sealed record Snapshot(IReadOnlyList<SigningKey> Signing, IReadOnlyList<RSA> Encryption, HashSet<string> KeyIds);
+    private sealed record Snapshot(IReadOnlyList<SigningKey> Signing, IReadOnlyList<EncryptionKey> Encryption, HashSet<string> KeyIds);
+
+    private sealed record EncryptionKey(string KeyId, RSA Key, DateTimeOffset ActivatesAt);
 
     private List<(StoredKey Stored, RSA Key)> LoadOrCreate(AuthenticationDbContext db, List<StoredKey> stored, KeyUse use, DateTimeOffset now)
     {
@@ -275,8 +297,9 @@ internal static class KeyTransaction
 }
 
 /// <summary>
-/// Rotates database signing keys on schedule and reloads the server's credentials when the set changes or a pending key
-/// activates, without a restart (docs/DESIGN.md §17, I4).
+/// Rotates database signing keys and the encryption key on schedule and reloads the server's credentials when the set
+/// changes or a pending key activates, without a restart (docs/DESIGN.md §17, I4). While another provider signs, only the
+/// encryption key rotates (AUTHN-11).
 /// </summary>
 internal sealed partial class KeyRotationService(
     DatabaseKeyStore store,
@@ -290,7 +313,7 @@ internal sealed partial class KeyRotationService(
         var settings = options.Value;
         if (!store.Signs)
         {
-            // Another provider signs: nothing to rotate here, and the database's own signing keys are never published.
+            // Another provider signs: the database's own signing keys are never published. The encryption key still rotates.
             try
             {
                 await RetireUnusedSigningKeysAsync(stoppingToken).ConfigureAwait(false);
@@ -304,8 +327,6 @@ internal sealed partial class KeyRotationService(
             {
                 LogRotationFailed(logger, exception);
             }
-
-            return;
         }
 
         if (!settings.RotationEnabled)
@@ -359,11 +380,7 @@ internal sealed partial class KeyRotationService(
 
     internal async Task RotateOnceAsync(CancellationToken cancellationToken)
     {
-        if (!store.Signs)
-        {
-            return;
-        }
-
+        var signs = store.Signs;
         var settings = options.Value;
         var now = time.GetUtcNow();
 
@@ -374,7 +391,9 @@ internal sealed partial class KeyRotationService(
         var (changed, activeIds) = await KeyTransaction.RunAsync(db, async () =>
         {
             var all = await db.StoredKeys.Where(key => key.RetiredAt == null).ToListAsync(cancellationToken).ConfigureAwait(false);
-            var plan = KeyRotation.Plan([.. all.Where(key => key.Use == KeyUse.Signing)], now, settings.RotationInterval, settings.Overlap);
+            var plan = signs
+                ? KeyRotation.Plan([.. all.Where(key => key.Use == KeyUse.Signing)], now, settings.RotationInterval, settings.Overlap)
+                : new KeyRotationPlan(false, []);
             if (plan.CreateNew)
             {
                 var created = store.CreateKey(KeyUse.Signing, now, settings.ActivationDelay);
@@ -390,8 +409,27 @@ internal sealed partial class KeyRotationService(
                 LogKeyRetired(logger, retired.KeyId);
             }
 
+            // The encryption key: a successor only decrypts until every instance has loaded it, then encrypts; the old one
+            // decrypts for the overlap, longer than any refresh token it encrypted lives.
+            var encryption = KeyRotation.Plan([.. all.Where(key => key.Use == KeyUse.Encryption)], now, settings.EncryptionRotationInterval, settings.Overlap);
+            if (encryption.CreateNew)
+            {
+                var created = store.CreateKey(KeyUse.Encryption, now, settings.ActivationDelay);
+                db.StoredKeys.Add(created);
+                all.Add(created);
+                LogEncryptionKeyCreated(logger, created.KeyId, created.ActivatesAt);
+            }
+
+            foreach (var retired in encryption.ToRetire)
+            {
+                retired.Retire(now);
+                all.Remove(retired);
+                LogEncryptionKeyRetired(logger, retired.KeyId);
+            }
+
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            return (plan.CreateNew || plan.ToRetire.Count > 0, all.Select(key => key.KeyId).ToList());
+            var changed = plan.CreateNew || plan.ToRetire.Count > 0 || encryption.CreateNew || encryption.ToRetire.Count > 0;
+            return (changed, all.Select(key => key.KeyId).ToList());
         }, cancellationToken).ConfigureAwait(false);
 
         // Another replica may have rotated: reload whenever storage holds other keys than the ones loaded here.
@@ -410,6 +448,12 @@ internal sealed partial class KeyRotationService(
 
     [LoggerMessage(EventId = 8203, Level = LogLevel.Information, Message = "Retired signing key {KeyId}; every token it signed has expired.")]
     private static partial void LogKeyRetired(ILogger logger, string keyId);
+
+    [LoggerMessage(EventId = 8206, Level = LogLevel.Information, Message = "Created encryption key {KeyId}; it decrypts now and encrypts from {ActivatesAt:o}.")]
+    private static partial void LogEncryptionKeyCreated(ILogger logger, string keyId, DateTimeOffset activatesAt);
+
+    [LoggerMessage(EventId = 8207, Level = LogLevel.Information, Message = "Retired encryption key {KeyId}; every token it encrypted has expired.")]
+    private static partial void LogEncryptionKeyRetired(ILogger logger, string keyId);
 
     [LoggerMessage(EventId = 8204, Level = LogLevel.Error, Message = "Signing-key rotation failed; retrying at the next check.")]
     private static partial void LogRotationFailed(ILogger logger, Exception exception);

@@ -126,6 +126,42 @@ public sealed class KeyStoreTests
         logs.Messages.ShouldNotContain(message => message.StartsWith("Created signing key", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task The_encryption_key_rotates_while_another_provider_signs_and_a_successor_encrypts_only_once_every_instance_has_it()
+    {
+        await using var server = await TokenServerHost.StartAsync(configure: builder => builder.Services.AddSingleton<ITokenKeyProvider, FixedKeys>());
+        var store = server.Services.GetRequiredService<DatabaseKeyStore>();
+        var settings = server.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<SigningKeyOptions>>().Value;
+        var credentials = server.Services.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<OpenIddict.Server.OpenIddictServerOptions>>();
+        var rotation = server.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>().OfType<KeyRotationService>().Single();
+        var first = Modulus(store.GetEncryptionKeys().ShouldHaveSingleItem());
+        Encryptor(credentials).ShouldBe(first);
+
+        server.Time.Advance(settings.EncryptionRotationInterval + TimeSpan.FromMinutes(1));
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        store.GetEncryptionKeys().Count.ShouldBe(2);
+        Modulus(store.GetEncryptionKeys()[0]).ShouldBe(first, "a new key only decrypts until every instance has loaded it");
+        Encryptor(credentials).ShouldBe(first);
+        credentials.CurrentValue.EncryptionCredentials.Count.ShouldBe(2, "the server can already read what the new key encrypts");
+
+        server.Time.Advance(settings.ActivationDelay);
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        var second = Modulus(store.GetEncryptionKeys()[0]);
+        second.ShouldNotBe(first);
+        Encryptor(credentials).ShouldBe(second, "the server's credentials follow, though the database doesn't sign");
+
+        server.Time.Advance(settings.Overlap);
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        Modulus(store.GetEncryptionKeys().ShouldHaveSingleItem()).ShouldBe(second);
+        (await ActiveKeysAsync(server)).Count(key => key.Use == KeyUse.Encryption).ShouldBe(1);
+        (await ActiveKeysAsync(server)).ShouldNotContain(key => key.Use == KeyUse.Signing);
+    }
+
+    private static string Modulus(System.Security.Cryptography.RSA key) => Convert.ToBase64String(key.ExportParameters(false).Modulus!);
+
+    private static string Encryptor(Microsoft.Extensions.Options.IOptionsMonitor<OpenIddict.Server.OpenIddictServerOptions> credentials) =>
+        Modulus(((Microsoft.IdentityModel.Tokens.RsaSecurityKey)credentials.CurrentValue.EncryptionCredentials[0].Key).Rsa);
+
     private sealed class FixedKeys : ITokenKeyProvider
     {
         private readonly IReadOnlyList<SigningKey> _keys = [new("fixed", System.Security.Cryptography.RSA.Create(2048), DateTimeOffset.MinValue)];

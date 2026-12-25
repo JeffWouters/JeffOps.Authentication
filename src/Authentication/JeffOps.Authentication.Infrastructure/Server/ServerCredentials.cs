@@ -39,17 +39,24 @@ internal sealed class ServerCredentialsSetup(ITokenKeyProvider signing, Database
 
 /// <summary>
 /// Invalidates cached options when the keys change, so the next request rebuilds them: the server's credentials, and the
-/// local validation that copies them.
+/// local validation that copies them. Listens to the database store as well when another provider signs: the encryption key
+/// rotates there (AUTHN-11).
 /// </summary>
 internal sealed class KeysChangeTokenSource<TOptions> : IOptionsChangeTokenSource<TOptions>, IDisposable
 {
     private readonly ITokenKeyProvider _provider;
+    private readonly DatabaseKeyStore? _store;
     private CancellationTokenSource _changed = new();
 
-    public KeysChangeTokenSource(ITokenKeyProvider provider)
+    public KeysChangeTokenSource(ITokenKeyProvider provider, DatabaseKeyStore store)
     {
         _provider = provider;
         _provider.KeysChanged += OnKeysChanged;
+        if (!ReferenceEquals(provider, store))
+        {
+            _store = store;
+            _store.KeysChanged += OnKeysChanged;
+        }
     }
 
     public string? Name => Options.DefaultName;
@@ -59,6 +66,11 @@ internal sealed class KeysChangeTokenSource<TOptions> : IOptionsChangeTokenSourc
     public void Dispose()
     {
         _provider.KeysChanged -= OnKeysChanged;
+        if (_store is not null)
+        {
+            _store.KeysChanged -= OnKeysChanged;
+        }
+
         _changed.Dispose();
     }
 

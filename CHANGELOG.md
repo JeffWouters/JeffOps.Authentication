@@ -20,6 +20,10 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
   `signin/{provider}`, `account/login/discover` and
   `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256: 400, or at `connect/authorize`
   an `invalid_request` error for the client.
+- **Encryption key rotation** (AUTHN-11): the database encryption key (refresh tokens and codes) rotates every
+  `SigningKeys:EncryptionRotationInterval` (90 days), also while Key Vault signs. A successor only decrypts for
+  `ActivationDelay` before it encrypts, so every replica has loaded it; the old key decrypts for `Overlap`, then retires
+  (events 8206, 8207). The server's credentials now also reload when the database store changes while another provider signs.
 - **Login hardening** (AUTHN-21): without tenant-registered providers, the sign-in pages' `form-action` lists only the
   providers and the clients' redirect origins instead of any `https:`; discovery and the key set answer
   `Cache-Control: public, max-age=300`; a claim the provider left out for having too many values (Entra's group overage)
