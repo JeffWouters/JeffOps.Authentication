@@ -146,6 +146,44 @@ public static class UpstreamIdentity
         return claims;
     }
 
+    /// <summary>
+    /// The claim types checked again with the provider (<see cref="IProviderSessionChecks"/>): every type a client takes from
+    /// upstream, except the authentication contexts (they describe the sign-in, not the user, and a refresh doesn't repeat them).
+    /// </summary>
+    public static IReadOnlyCollection<string> RefreshableTypes(TokenServerOptions options, ClaimNames names)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return [.. options.Clients.SelectMany(client => client.UpstreamClaims)
+            .Where(type => !IsReserved(type, names) && !AuthenticationContexts.ProviderClaims.Contains(type))
+            .Distinct(StringComparer.Ordinal)];
+    }
+
+    /// <summary>
+    /// <paramref name="upstream"/> (what a client gets from the sign-in or its grant) with the provider's latest values of
+    /// the checked claim types in place of the old ones: a role the provider withdrew is gone, a new one is there. Unchanged
+    /// when nothing is forwarded or no check has returned values.
+    /// </summary>
+    public static IReadOnlyList<Claim> Refreshed(IReadOnlyList<Claim> upstream, IReadOnlyDictionary<string, IReadOnlyList<string>>? latest, ClientDefinition? client, ClaimNames names)
+    {
+        ArgumentNullException.ThrowIfNull(upstream);
+        if (latest is null || client is null || upstream.Count == 0)
+        {
+            return upstream;
+        }
+
+        var allowed = Allowed(client, names).ToHashSet(StringComparer.Ordinal);
+        var refreshed = upstream.Where(claim => !latest.ContainsKey(claim.Type)).ToList();
+        foreach (var (type, values) in latest)
+        {
+            if (allowed.Contains(type))
+            {
+                refreshed.AddRange(values.Select(value => new Claim(type, value)));
+            }
+        }
+
+        return refreshed;
+    }
+
     /// <summary>The values of the provider's <paramref name="claimType"/> the sign-in cookie kept.</summary>
     public static IEnumerable<string> SignInValues(ClaimsPrincipal? signIn, string claimType) =>
         signIn?.FindAll(SignInPrefix + claimType).Select(claim => claim.Value) ?? [];

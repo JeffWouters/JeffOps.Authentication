@@ -70,7 +70,8 @@ public sealed class RefreshSessionHandler(
         }
 
         // The provider the user signed in through may have ended the session since: asked again at most once per its interval.
-        if (!await providerSessions.StandsAsync(account.Id, sessionId, cancellationToken).ConfigureAwait(false))
+        var provider = await providerSessions.CheckAsync(account.Id, sessionId, cancellationToken).ConfigureAwait(false);
+        if (!provider.Stands)
         {
             return Error.Unauthorized(GrantErrors.SessionRevoked, "Your identity provider ended this session. Sign in again.");
         }
@@ -94,7 +95,10 @@ public sealed class RefreshSessionHandler(
             claims.Add(new Claim(names.SessionId, sessionId));
         }
 
-        claims.AddRange(JeffOps.Authentication.Application.Federation.UpstreamIdentity.FromGrant(stored, JeffOps.Authentication.Application.Federation.ClientProviders.Find(options.Value, command.ClientId), names));
+        // The provider's roles and groups as of its last check, not as of the sign-in (AUTHN-5).
+        var client = JeffOps.Authentication.Application.Federation.ClientProviders.Find(options.Value, command.ClientId);
+        claims.AddRange(JeffOps.Authentication.Application.Federation.UpstreamIdentity.Refreshed(
+            JeffOps.Authentication.Application.Federation.UpstreamIdentity.FromGrant(stored, client, names), provider.Claims, client, names));
 
         if (account.RecordActivity(time.GetUtcNow()))
         {

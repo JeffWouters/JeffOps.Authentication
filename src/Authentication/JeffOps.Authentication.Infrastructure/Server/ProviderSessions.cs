@@ -39,7 +39,10 @@ public sealed class ProviderSessionEntry
     /// <summary>Whose session it is.</summary>
     public Guid AccountId { get; private set; }
 
-    /// <summary>The provider's refresh token, protected with Data Protection.</summary>
+    /// <summary>
+    /// The provider's refresh token, protected with Data Protection; with the provider's latest values of the checked claims
+    /// once a check returned them (<see cref="ProviderSessionSecret"/>).
+    /// </summary>
     public string ProtectedRefreshToken { get; private set; } = string.Empty;
 
     /// <summary>When the provider last accepted the session (or the sign-in), in Unix milliseconds.</summary>
@@ -84,32 +87,37 @@ internal sealed partial class DatabaseProviderSessionChecks(
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<bool> StandsAsync(string sessionId, CancellationToken cancellationToken)
+    public async Task<ProviderSessionCheck> CheckAsync(string sessionId, IReadOnlyCollection<string> claimTypes, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(sessionId);
+        ArgumentNullException.ThrowIfNull(claimTypes);
         var now = time.GetUtcNow();
         var nowMs = now.ToUnixTimeMilliseconds();
         var entry = await db.ProviderSessions.FirstOrDefaultAsync(session => session.SessionId == sessionId && session.ExpiresAtUnixMs > nowMs, cancellationToken)
             .ConfigureAwait(false);
 
-        // Not a checked session, a provider no longer checked, or checked recently enough.
-        if (entry is null
-            || IntervalOf(entry.Provider) is not { } interval
-            || now - DateTimeOffset.FromUnixTimeMilliseconds(entry.CheckedAtUnixMs) < interval)
+        // Not a checked session, or a provider no longer checked.
+        if (entry is null || ProviderOf(entry.Provider) is not { SessionCheckInterval: { } interval } provider)
         {
-            return true;
+            return ProviderSessionCheck.Unchecked;
         }
 
-        string refreshToken;
+        ProviderSessionSecret secret;
         try
         {
-            refreshToken = Protector.Unprotect(entry.ProtectedRefreshToken);
+            secret = ProviderSessionSecret.Read(Protector.Unprotect(entry.ProtectedRefreshToken));
         }
         catch (CryptographicException exception)
         {
             // The key ring no longer reads it, so the session can't be checked any more: it ends, and the user signs in again.
             LogUnreadable(logger, entry.Provider, exception);
-            return false;
+            return new ProviderSessionCheck(false);
+        }
+
+        // Checked recently enough: the values of that check stand.
+        if (now - DateTimeOffset.FromUnixTimeMilliseconds(entry.CheckedAtUnixMs) < interval)
+        {
+            return new ProviderSessionCheck(true, secret.Claims);
         }
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -119,29 +127,36 @@ internal sealed partial class DatabaseProviderSessionChecks(
             var result = await services.GetRequiredService<OpenIddictClientService>().AuthenticateWithRefreshTokenAsync(new RefreshTokenAuthenticationRequest
             {
                 ProviderName = entry.Provider,
-                RefreshToken = refreshToken,
+                RefreshToken = secret.RefreshToken,
                 DisableUserInfo = true,
                 CancellationToken = timeout.Token,
             }).ConfigureAwait(false);
 
-            // Providers that rotate refresh tokens (Entra does) return a new one; keep it.
-            entry.Accepted(result.RefreshToken is { Length: > 0 } rotated ? Protector.Protect(rotated) : entry.ProtectedRefreshToken, nowMs);
+            // Providers that rotate refresh tokens (Entra does) return a new one; keep it. A new ID token says what the provider
+            // reports about the user now: those values replace the sign-in's from here on. Without one, the last ones stand.
+            // Only claims the provider puts in every ID token: one that came from its userinfo endpoint isn't in this one.
+            var refreshable = claimTypes.Where(provider.IdentityTokenClaims.Contains).ToList();
+            var latest = result.IdentityTokenPrincipal is not null && result.Principal is { } identity && refreshable.Count > 0
+                ? refreshable.ToDictionary(type => type, type => (IReadOnlyList<string>)[.. identity.FindAll(type).Select(claim => claim.Value)], StringComparer.Ordinal)
+                : secret.Claims;
+            var kept = new ProviderSessionSecret(result.RefreshToken is { Length: > 0 } rotated ? rotated : secret.RefreshToken, latest);
+            entry.Accepted(Protector.Protect(kept.Write()), nowMs);
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            return true;
+            return new ProviderSessionCheck(true, latest);
         }
         catch (OpenIddictExceptions.ProtocolException exception) when (IsRefusal(exception))
         {
             LogRefused(logger, entry.Provider, exception.Error);
             db.ProviderSessions.Remove(entry);
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            return false;
+            return new ProviderSessionCheck(false);
         }
 #pragma warning disable CA1031 // Anything else (unreachable, too slow, a server error, this server's own client refused) is no verdict on the user.
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
 #pragma warning restore CA1031
         {
             LogUnavailable(logger, entry.Provider, exception);
-            return true;
+            return new ProviderSessionCheck(true, secret.Claims);
         }
     }
 
@@ -153,8 +168,8 @@ internal sealed partial class DatabaseProviderSessionChecks(
     private static bool IsRefusal(OpenIddictExceptions.ProtocolException exception) =>
         exception.Error is Errors.InvalidGrant or Errors.InteractionRequired or Errors.LoginRequired or Errors.ConsentRequired;
 
-    private TimeSpan? IntervalOf(string provider) =>
-        mappers.SelectMany(mapper => mapper.Providers).FirstOrDefault(known => string.Equals(known.Name, provider, StringComparison.Ordinal))?.SessionCheckInterval;
+    private ExternalProviderInfo? ProviderOf(string provider) =>
+        mappers.SelectMany(mapper => mapper.Providers).FirstOrDefault(known => string.Equals(known.Name, provider, StringComparison.Ordinal));
 
     [LoggerMessage(EventId = 8831, Level = LogLevel.Information, Message = "Provider {Provider} refused a session's refresh token ({Error}); the session ends.")]
     private static partial void LogRefused(ILogger logger, string provider, string? error);
@@ -164,4 +179,30 @@ internal sealed partial class DatabaseProviderSessionChecks(
 
     [LoggerMessage(EventId = 8833, Level = LogLevel.Warning, Message = "A session's refresh token for provider {Provider} can no longer be read; the session ends.")]
     private static partial void LogUnreadable(ILogger logger, string provider, Exception exception);
+}
+
+/// <summary>
+/// What a provider session keeps protected: the provider's refresh token and, once a check returned them, the provider's
+/// latest values of the checked claims. Entries written before the values were kept hold the bare refresh token.
+/// </summary>
+internal sealed record ProviderSessionSecret(string RefreshToken, IReadOnlyDictionary<string, IReadOnlyList<string>>? Claims)
+{
+    private sealed record Stored(string Rt, Dictionary<string, string[]>? C);
+
+    public string Write() => Claims is null
+        ? RefreshToken
+        : System.Text.Json.JsonSerializer.Serialize(new Stored(RefreshToken, Claims.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.Ordinal)));
+
+    public static ProviderSessionSecret Read(string value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        if (!value.StartsWith('{'))
+        {
+            return new ProviderSessionSecret(value, null);
+        }
+
+        var stored = System.Text.Json.JsonSerializer.Deserialize<Stored>(value)
+            ?? throw new CryptographicException("A provider session's secret is empty.");
+        return new ProviderSessionSecret(stored.Rt, stored.C?.ToDictionary(pair => pair.Key, pair => (IReadOnlyList<string>)pair.Value, StringComparer.Ordinal));
+    }
 }

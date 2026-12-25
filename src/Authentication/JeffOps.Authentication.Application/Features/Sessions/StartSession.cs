@@ -65,7 +65,8 @@ public sealed class StartSessionHandler(
         }
 
         // The provider the user signed in through may have ended the session since: asked again at most once per its interval.
-        if (!await providerSessions.StandsAsync(account.Id, command.SessionId, cancellationToken).ConfigureAwait(false))
+        var provider = await providerSessions.CheckAsync(account.Id, command.SessionId, cancellationToken).ConfigureAwait(false);
+        if (!provider.Stands)
         {
             return Error.Unauthorized(GrantErrors.SessionRevoked, "Your identity provider ended this session. Sign in again.");
         }
@@ -97,7 +98,10 @@ public sealed class StartSessionHandler(
         }
 
         // A first-party client receives the identity the user signed in with at the provider: recorded, as it says who they are there.
-        if (command.Upstream is { Count: > 0 } upstream)
+        // As of the provider's last check, when there was one since the sign-in (AUTHN-5).
+        if (command.Upstream is { Count: > 0 } signedInUpstream
+            && JeffOps.Authentication.Application.Federation.UpstreamIdentity.Refreshed(
+                signedInUpstream, provider.Claims, JeffOps.Authentication.Application.Federation.ClientProviders.Find(options.Value, command.ClientId), names) is { Count: > 0 } upstream)
         {
             claims.AddRange(upstream);
             await audit.WriteAsync(new JeffOps.Authentication.Abstractions.Auditing.AuditRecord("session.upstream_identity_forwarded", "account", account.Id.ToString())

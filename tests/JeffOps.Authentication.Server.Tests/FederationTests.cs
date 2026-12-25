@@ -291,6 +291,73 @@ public sealed class FederationTests
     }
 
     [Fact]
+    public async Task A_role_the_provider_withdrew_leaves_the_access_tokens_at_its_next_check()
+    {
+        // The provider reports a role in every ID token, refreshed ones too, as Entra reports wids.
+        var roles = new ReportedRoles { Value = "Global Administrator" };
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(
+            upstream,
+            new()
+            {
+                ["JeffOps:TokenServer:Federation:OpenRegistration"] = "true",
+                ["JeffOps:TokenServer:Clients:0:UpstreamClaims:0"] = "roles",
+            },
+            configureProvider: provider =>
+            {
+                provider.SessionCheckInterval = TimeSpan.FromMinutes(15);
+                provider.IdentityTokenClaims.Add("roles");
+            },
+            configure: Reporting(roles));
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        using var browser = new Browser(downstream);
+        var (authorize, verifier) = AuthorizePath("openid offline_access api");
+        var callback = await SignInThroughUpstreamAsync(downstream, upstream, browser, upstreamAccount.Id, returnUrl: authorize);
+        var code = await browser.GetAsync(downstream, callback.Headers.Location!.OriginalString);
+        var tokens = await RedeemAsync(downstream, code.Headers.Location!, verifier);
+        tokens.Claims("roles").ShouldBe(["Global Administrator"]);
+
+        // A check whose new ID token still reports the role keeps it.
+        Advance(TimeSpan.FromMinutes(16), upstream, downstream);
+        var checkedOnce = await downstream.RefreshAsync(tokens.RefreshToken!);
+        checkedOnce.Claims("roles").ShouldBe(["Global Administrator"], checkedOnce.Body.ToString());
+
+        // The provider withdraws it. Within the interval it isn't asked …
+        roles.Value = null;
+        Advance(TimeSpan.FromMinutes(5), upstream, downstream);
+        var early = await downstream.RefreshAsync(checkedOnce.RefreshToken!);
+        early.Claims("roles").ShouldBe(["Global Administrator"], early.Body.ToString());
+
+        // … at the next check its new ID token counts, for this refresh and the ones after it.
+        Advance(TimeSpan.FromMinutes(11), upstream, downstream);
+        var late = await downstream.RefreshAsync(early.RefreshToken!);
+        late.AccessToken.ShouldNotBeNull(late.Body.ToString());
+        late.Claims("roles").ShouldBeEmpty();
+        Advance(TimeSpan.FromMinutes(1), upstream, downstream);
+        (await downstream.RefreshAsync(late.RefreshToken!)).Claims("roles").ShouldBeEmpty();
+    }
+
+    /// <summary>The role the provider reports in its ID tokens; null: none.</summary>
+    private sealed class ReportedRoles
+    {
+        public string? Value { get; set; }
+    }
+
+    private static Action<Microsoft.AspNetCore.Builder.WebApplicationBuilder> Reporting(ReportedRoles roles) => builder =>
+        builder.Services.AddOpenIddict().AddClient().AddEventHandler<OpenIddict.Client.OpenIddictClientEvents.ProcessAuthenticationContext>(handler => handler
+            .UseInlineHandler(context =>
+            {
+                if (roles.Value is { } role && context.MergedPrincipal?.Identity is ClaimsIdentity identity)
+                {
+                    identity.AddClaim(new Claim("roles", role));
+                }
+
+                return default;
+            })
+            .SetOrder(OpenIddict.Client.OpenIddictClientHandlers.PopulateMergedPrincipal.Descriptor.Order + 1)
+            .SetType(OpenIddict.Client.OpenIddictClientHandlerType.Custom));
+
+    [Fact]
     public async Task A_session_the_provider_ended_ends_here_at_its_next_check()
     {
         await using var upstream = await StartUpstreamAsync();

@@ -35,6 +35,13 @@ public sealed record ExternalProviderInfo(string Name, string DisplayName)
     /// null: never, the session lasts its lifetime.
     /// </summary>
     public TimeSpan? SessionCheckInterval { get; init; }
+
+    /// <summary>
+    /// The claims this provider puts in every ID token, also the one a refresh returns: a session check takes their latest
+    /// values from it, and one the provider no longer reports is gone from the session's tokens (AUTHN-5). Claims a provider
+    /// only gives at sign-in (from its userinfo endpoint) aren't listed: a refresh would lose them.
+    /// </summary>
+    public IReadOnlyCollection<string> IdentityTokenClaims { get; init; } = [];
 }
 
 /// <summary>

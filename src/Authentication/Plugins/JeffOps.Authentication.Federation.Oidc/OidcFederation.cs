@@ -38,6 +38,12 @@ public sealed class OidcProviderOptions
     /// refuses it ends the session. Null (the default): never.
     /// </summary>
     public TimeSpan? SessionCheckInterval { get; set; }
+
+    /// <summary>
+    /// The claims the provider puts in every ID token, also refreshed ones: a session check takes their latest values from
+    /// it (<see cref="ExternalProviderInfo.IdentityTokenClaims"/>). Default: none.
+    /// </summary>
+    public IList<string> IdentityTokenClaims { get; } = [];
 }
 
 /// <summary>Registers upstream OpenID Connect providers and the OpenIddict client they share.</summary>
@@ -92,7 +98,7 @@ public static class OidcFederationExtensions
 
         builder.AddOpenIddictClient().AddRegistration(registration);
         builder.Services.AddSingleton<IExternalIdentityMapper>(provider => new OidcIdentityMapper(
-            new ExternalProviderInfo(name, options.DisplayName ?? name) { SessionCheckInterval = options.SessionCheckInterval },
+            new ExternalProviderInfo(name, options.DisplayName ?? name) { SessionCheckInterval = options.SessionCheckInterval, IdentityTokenClaims = [.. options.IdentityTokenClaims] },
             provider.GetRequiredService<IOptions<FederationOptions>>()));
         return builder;
     }

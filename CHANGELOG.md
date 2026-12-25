@@ -20,6 +20,12 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
   `signin/{provider}`, `account/login/discover` and
   `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256: 400, or at `connect/authorize`
   an `invalid_request` error for the client.
+- **Upstream roles and groups follow the provider** (AUTHN-5): at each session check the provider's new ID token gives
+  the latest values of the claims clients take from it (`UpstreamClaims`) that the provider puts in every ID token
+  (`ExternalProviderInfo.IdentityTokenClaims`; Entra: `wids`, `groups`, `roles`, `acct`; OIDC providers:
+  `IdentityTokenClaims`, default none); they replace the sign-in's values in the session's tokens from then on, so a
+  withdrawn role is gone within one check interval. Kept with the provider's refresh token (Data Protection). **Breaking**
+  for custom `IProviderSessionChecks`: `StandsAsync` became `CheckAsync`, returning `ProviderSessionCheck`.
 - **Back-channel logout** (AUTHN-10): only clients holding a token of the account that hasn't expired are told; a
   client that can't be reached, or answers 5xx, 408 or 429, is tried again after 5, 10, 20, 30, 60 and 60 seconds,
   independent of the request (in memory: a restart drops waiting retries; event 8823 when giving up, 8824 when over
