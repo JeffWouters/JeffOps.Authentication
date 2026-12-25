@@ -20,6 +20,8 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
   `signin/{provider}`, `account/login/discover` and
   `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256: 400, or at `connect/authorize`
   an `invalid_request` error for the client.
+- **Replicas starting together** (AUTHN-13): seeding scopes and clients is tried again (up to 5 times, event 8808) when
+  another instance wrote the same rows at the same moment, instead of the process exiting at startup.
 - **`email_verified` in every user token** (AUTHN-18): access tokens (sessions, personal access tokens, impersonation
   and tenant switch) carry `email_verified` next to `email`, ID tokens with the `email` scope too. `email_verified` is
   this server's own claim now: **breaking** for a client listing it in `UpstreamClaims` (startup fails).

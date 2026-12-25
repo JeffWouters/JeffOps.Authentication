@@ -55,14 +55,46 @@ internal sealed partial class AuthenticationStartup(IServiceProvider services, I
     /// <summary>Words that mark a secret copied from a sample or development configuration (such as the reference host's).</summary>
     private static readonly string[] PlaceholderMarkers = ["development", "replace", "changeme", "change-me", "placeholder", "example"];
 
+    /// <summary>How often seeding is tried when another replica seeds the same rows at the same moment.</summary>
+    internal const int SeedAttempts = 5;
+
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        await using var scope = services.CreateAsyncScope();
-        foreach (var initializer in scope.ServiceProvider.GetServices<IAuthenticationDatabaseInitializer>())
+        await using (var scope = services.CreateAsyncScope())
         {
-            await initializer.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            foreach (var initializer in scope.ServiceProvider.GetServices<IAuthenticationDatabaseInitializer>())
+            {
+                await initializer.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
+        // Replicas starting together seed the same scopes and clients: the one that loses a write (OpenIddict's concurrency
+        // check, or a unique index on a row the other created) reads again and seeds on what the other wrote (AUTHN-13).
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await SeedAsync(cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (Exception exception) when (attempt < SeedAttempts && IsConcurrentWrite(exception) && !cancellationToken.IsCancellationRequested)
+            {
+                LogSeedConflict(logger, attempt);
+                await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt + System.Security.Cryptography.RandomNumberGenerator.GetInt32(100)), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    internal static bool IsConcurrentWrite(Exception exception) =>
+        exception is OpenIddictExceptions.ConcurrencyException or DbUpdateException
+        || (exception.InnerException is { } inner && IsConcurrentWrite(inner));
+
+    [LoggerMessage(EventId = 8808, Level = LogLevel.Information, Message = "Another instance seeded scopes or clients at the same moment (attempt {Attempt}); seeding again.")]
+    private static partial void LogSeedConflict(ILogger logger, int attempt);
+
+    private async Task SeedAsync(CancellationToken cancellationToken)
+    {
+        await using var scope = services.CreateAsyncScope();
         await SeedScopesAsync(scope.ServiceProvider.GetRequiredService<IOpenIddictScopeManager>(), cancellationToken).ConfigureAwait(false);
 
         var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
