@@ -21,6 +21,10 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
   in the new `MaintenanceLeases` table for the interval. The batched deletes are ordered (no more EF warning 10102). New
   indexes on the token and authorization tables' `CreationDate` (the prune) and `Subject` (finding a subject's clients),
   built online where the edition can. SQL Server migration `StoreMaintenanceLeases`.
+- **Signing out answers at once** (PERF-AUTHN-V3). The clients holding a grant of the subject are found with one query
+  of distinct client ids (no tracked entities, no per-row lookups); the back-channel logouts of a single ended session
+  (sign-out, refresh-token reuse) are sent in the background with the same timeout and retries, so a slow client no
+  longer holds the sign-out page. Ending all of an account's sessions still waits for the first attempt.
 
 ### Security
 

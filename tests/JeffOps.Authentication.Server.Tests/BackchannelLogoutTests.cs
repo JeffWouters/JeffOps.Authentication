@@ -5,6 +5,7 @@ using JeffOps.Authentication.Application.Features.Sessions.EndSession;
 using JeffOps.Authentication.SharedKernel.Handlers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.IdentityModel.JsonWebTokens;
 
 namespace JeffOps.Authentication.Server.Tests;
@@ -25,6 +26,7 @@ public sealed class BackchannelLogoutTests
 
         await EndSessionAsync(host, account.Id);
 
+        await WaitForAsync(() => !clients.Told.IsEmpty);
         clients.Told.ShouldBe(["a.test"], "the service client holds no grant of this account");
         var token = new JsonWebToken(clients.Tokens.Single());
         (token.ValidTo - token.IssuedAt).ShouldBeLessThanOrEqualTo(TimeSpan.FromSeconds(120));
@@ -47,6 +49,7 @@ public sealed class BackchannelLogoutTests
 
         await EndSessionAsync(host, account.Id);
 
+        await WaitForAsync(() => !clients.Told.IsEmpty);
         clients.Told.ShouldBe(["a.test"], "the client may still keep a session of its own");
     }
 
@@ -74,6 +77,7 @@ public sealed class BackchannelLogoutTests
         (await host.SignInAsync(account.Id)).Status.ShouldBe(HttpStatusCode.OK);
 
         await EndSessionAsync(host, account.Id);
+        await WaitForAsync(() => clients.Attempts >= 1);
         clients.Told.ShouldBeEmpty();
         clients.Attempts.ShouldBe(1);
 
@@ -100,6 +104,7 @@ public sealed class BackchannelLogoutTests
         host.Time.Advance(TimeSpan.FromMinutes(1));
         (await host.RefreshAsync(refreshToken)).Error.ShouldBe("invalid_grant");
 
+        await WaitForAsync(() => !clients.Told.IsEmpty);
         clients.Told.ShouldBe(["a.test"]);
         new JsonWebToken(clients.Tokens.Single()).TryGetPayloadValue<string>("sid", out var sid).ShouldBeTrue();
         sid.ShouldNotBeNullOrEmpty();
@@ -128,7 +133,55 @@ public sealed class BackchannelLogoutTests
 
         host.Time.Advance(TimeSpan.FromMinutes(1));
         (await host.RefreshAsync(refreshToken)).Error.ShouldBe("invalid_grant");
+        await WaitForAsync(() => !clients.Told.IsEmpty);
         clients.Told.ShouldBe(["a.test"]);
+    }
+
+    [Fact]
+    public async Task Signing_out_finds_the_clients_in_one_query_and_doesn_t_wait_for_them()
+    {
+        var clients = new Clients();
+        var logs = new MalformedRequestTests.LevelledLogs();
+        await using var host = await TokenServerHost.StartAsync(new() { ["JeffOps:TokenServer:BackchannelLogoutTimeout"] = "00:00:05", [Bff] = "https://hangs.test/logout" }, configure: builder =>
+        {
+            builder.Services.AddHttpClient("JeffOps.BackchannelLogout").ConfigurePrimaryHttpMessageHandler(() => clients);
+            builder.Logging.SetMinimumLevel(Microsoft.Extensions.Logging.LogLevel.Debug);
+            builder.Services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(logs);
+        });
+        var account = await host.CreateAccountAsync();
+        var tokens = await host.SignInAsync(account.Id);
+        for (var i = 0; i < 5; i++)
+        {
+            tokens = await host.RefreshAsync(tokens.RefreshToken!);
+        }
+
+        var before = Lookups(logs);
+        var elapsed = Stopwatch.StartNew();
+        await EndSessionAsync(host, account.Id);
+        elapsed.Stop();
+
+        elapsed.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(2), "the hanging client is told in the background");
+        await WaitForAsync(() => clients.Attempts >= 1);
+        (Lookups(logs) - before).ShouldBe(1, "one statement over tokens and authorizations, whatever the number of rows");
+    }
+
+    /// <summary>The statements that read the token and authorization tables by subject.</summary>
+    private static int Lookups(MalformedRequestTests.LevelledLogs logs) =>
+        logs.Messages.Count(message => message.StartsWith("Executed DbCommand", StringComparison.Ordinal)
+            && message.Contains("OpenIddictAuthorizations", StringComparison.Ordinal)
+            && message.Contains("OpenIddictTokens", StringComparison.Ordinal)
+            && message.Contains("Subject", StringComparison.Ordinal));
+
+    /// <summary>Waits (real time, at most 5 s) for a background logout.</summary>
+    private static async Task WaitForAsync(Func<bool> done)
+    {
+        var waited = Stopwatch.StartNew();
+        while (!done() && waited.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            await Task.Delay(20, TestContext.Current.CancellationToken);
+        }
+
+        done().ShouldBeTrue("the background logout didn't happen");
     }
 
     [Fact]

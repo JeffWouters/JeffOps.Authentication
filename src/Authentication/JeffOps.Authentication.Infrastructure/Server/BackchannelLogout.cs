@@ -11,7 +11,9 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
+using Microsoft.EntityFrameworkCore;
 using OpenIddict.Abstractions;
+using OpenIddict.EntityFrameworkCore.Models;
 
 namespace JeffOps.Authentication.Infrastructure.Server;
 
@@ -25,8 +27,7 @@ namespace JeffOps.Authentication.Infrastructure.Server;
 /// </summary>
 internal sealed class BackchannelLogoutNotifier(
     IOpenIddictTokenManager tokens,
-    IOpenIddictAuthorizationManager authorizations,
-    IOpenIddictApplicationManager applications,
+    Persistence.AuthenticationDbContext db,
     BackchannelLogoutSender sender,
     IOptions<TokenServerOptions> options,
     TimeProvider time)
@@ -61,13 +62,15 @@ internal sealed class BackchannelLogoutNotifier(
 
     /// <summary>
     /// One session ended (the user signed out here, or a refresh token was used twice and its chain revoked): clients drop
-    /// that session. Its refresh tokens are refused by the refresh grant; the account's other sessions continue.
+    /// that session. Its refresh tokens are refused by the refresh grant; the account's other sessions continue. The clients
+    /// are found here (one query); telling them happens in the background (PERF-AUTHN-V3): back-channel logout is best-effort,
+    /// and a slow client must not hold the sign-out page. Failures are logged and retried as before.
     /// </summary>
     public async Task SessionEndedAsync(Guid accountId, string sessionId, CancellationToken cancellationToken)
     {
         var subject = accountId.ToString();
         var clients = await ClientsHoldingGrantsAsync(subject, cancellationToken).ConfigureAwait(false);
-        await sender.SendAsync(clients, subject, sessionId, cancellationToken).ConfigureAwait(false);
+        sender.Enqueue(clients, subject, sessionId);
     }
 
     private async Task EndSessionsAsync(Guid accountId, CancellationToken cancellationToken)
@@ -95,41 +98,21 @@ internal sealed class BackchannelLogoutNotifier(
             return [];
         }
 
-        var now = time.GetUtcNow();
-        var since = now - options.Value.LongestSessionLifetime;
-        var applicationIds = new HashSet<string>(StringComparer.Ordinal);
-        await foreach (var authorization in authorizations.FindBySubjectAsync(subject, cancellationToken).ConfigureAwait(false))
-        {
-            if (await authorizations.GetCreationDateAsync(authorization, cancellationToken).ConfigureAwait(false) is not { } created || created >= since)
-            {
-                if (await authorizations.GetApplicationIdAsync(authorization, cancellationToken).ConfigureAwait(false) is { Length: > 0 } applicationId)
-                {
-                    applicationIds.Add(applicationId);
-                }
-            }
-        }
+        // One statement, only the distinct client ids, nothing tracked (PERF-AUTHN-V3); the indexes on Subject serve it.
+        var now = time.GetUtcNow().UtcDateTime;
+        var since = (time.GetUtcNow() - options.Value.LongestSessionLifetime).UtcDateTime;
+        var fromAuthorizations = db.Set<OpenIddictEntityFrameworkCoreAuthorization>()
+            .Where(authorization => authorization.Subject == subject && authorization.Application != null
+                && (authorization.CreationDate == null || authorization.CreationDate >= since))
+            .Select(authorization => authorization.Application!.ClientId);
 
         // Tokens without an authorization (a token exchange, for one) count the same way.
-        await foreach (var token in tokens.FindBySubjectAsync(subject, cancellationToken).ConfigureAwait(false))
-        {
-            var created = await tokens.GetCreationDateAsync(token, cancellationToken).ConfigureAwait(false);
-            var expires = await tokens.GetExpirationDateAsync(token, cancellationToken).ConfigureAwait(false);
-            if ((created is null || created >= since || expires is null || expires > now)
-                && await tokens.GetApplicationIdAsync(token, cancellationToken).ConfigureAwait(false) is { Length: > 0 } applicationId)
-            {
-                applicationIds.Add(applicationId);
-            }
-        }
-
-        var clientIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var applicationId in applicationIds)
-        {
-            if (await applications.FindByIdAsync(applicationId, cancellationToken).ConfigureAwait(false) is { } application
-                && await applications.GetClientIdAsync(application, cancellationToken).ConfigureAwait(false) is { } clientId)
-            {
-                clientIds.Add(clientId);
-            }
-        }
+        var fromTokens = db.Set<OpenIddictEntityFrameworkCoreToken>()
+            .Where(token => token.Subject == subject && token.Application != null
+                && (token.CreationDate == null || token.CreationDate >= since || token.ExpirationDate == null || token.ExpirationDate > now))
+            .Select(token => token.Application!.ClientId);
+        var clientIds = (await fromAuthorizations.Union(fromTokens).ToListAsync(cancellationToken).ConfigureAwait(false))
+            .OfType<string>().ToHashSet(StringComparer.Ordinal);
 
         return [.. withHook.Where(client => clientIds.Contains(client.ClientId))];
     }
@@ -164,6 +147,32 @@ internal sealed partial class BackchannelLogoutSender(
 
     private readonly CancellationTokenSource _stopping = new();
     private int _waiting;
+
+    /// <summary>
+    /// Tells <paramref name="clients"/> in the background, independent of the caller (its request may end first); those that
+    /// couldn't be reached are tried again later, as with <see cref="SendAsync"/>.
+    /// </summary>
+    public void Enqueue(IReadOnlyList<ClientDefinition> clients, string subject, string? sessionId)
+    {
+        if (clients.Count == 0 || _stopping.IsCancellationRequested)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await SendAsync(clients, subject, sessionId, _stopping.Token).ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // A background logout that fails is logged; the session has ended regardless.
+            catch (Exception exception)
+#pragma warning restore CA1031
+            {
+                LogFailed(logger, exception, string.Join(",", clients.Select(client => client.ClientId)));
+            }
+        });
+    }
 
     /// <summary>Tells <paramref name="clients"/> at once; those that couldn't be reached are tried again later.</summary>
     public Task SendAsync(IReadOnlyList<ClientDefinition> clients, string subject, string? sessionId, CancellationToken cancellationToken) =>
