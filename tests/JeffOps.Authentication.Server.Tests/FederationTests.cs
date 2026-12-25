@@ -382,6 +382,47 @@ public sealed class FederationTests
     }
 
     [Fact]
+    public async Task A_check_whose_ID_token_is_about_another_user_ends_the_session()
+    {
+        var subject = new ReportedRoles();
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(
+            upstream,
+            configureProvider: provider => provider.SessionCheckInterval = TimeSpan.FromMinutes(15),
+            configure: builder => builder.Services.AddOpenIddict().AddClient().AddEventHandler<OpenIddict.Client.OpenIddictClientEvents.ProcessAuthenticationContext>(handler => handler
+                .UseInlineHandler(context =>
+                {
+                    if (subject.Value is { } other && context.MergedPrincipal?.Identity is ClaimsIdentity identity)
+                    {
+                        foreach (var claim in identity.FindAll("sub").ToList())
+                        {
+                            identity.RemoveClaim(claim);
+                        }
+
+                        identity.AddClaim(new Claim("sub", other));
+                    }
+
+                    return default;
+                })
+                .SetOrder(OpenIddict.Client.OpenIddictClientHandlers.PopulateMergedPrincipal.Descriptor.Order + 1)
+                .SetType(OpenIddict.Client.OpenIddictClientHandlerType.Custom)));
+        var upstreamAccount = await upstream.CreateAccountAsync("lin@upstream.example");
+        var tokens = await SignInForTokensAsync(downstream, upstream, upstreamAccount.Id);
+
+        // A check about the same user keeps the session.
+        Advance(TimeSpan.FromMinutes(16), upstream, downstream);
+        var same = await downstream.RefreshAsync(tokens.RefreshToken!);
+        same.AccessToken.ShouldNotBeNull(same.Body.ToString());
+
+        // The provider's new ID token names someone else: the session ends.
+        subject.Value = Guid.NewGuid().ToString();
+        Advance(TimeSpan.FromMinutes(16), upstream, downstream);
+        var other = await downstream.RefreshAsync(same.RefreshToken!);
+        other.Error.ShouldBe("invalid_grant", other.Body.ToString());
+        other.Code.ShouldBe(GrantErrors.SessionRevoked);
+    }
+
+    [Fact]
     public async Task Signing_out_deletes_the_provider_s_refresh_token_at_once()
     {
         await using var upstream = await StartUpstreamAsync();

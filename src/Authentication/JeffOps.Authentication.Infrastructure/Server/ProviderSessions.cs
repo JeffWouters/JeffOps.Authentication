@@ -132,11 +132,31 @@ internal sealed partial class DatabaseProviderSessionChecks(
                 CancellationToken = timeout.Token,
             }).ConfigureAwait(false);
 
+            // A new ID token must be about the user this session signed in (sub, oid, tid: the login it is linked by). One
+            // about someone else is refused; one the mapper can't read leaves the last claims standing.
+            var sameUser = false;
+            if (result.IdentityTokenPrincipal is not null && result.Principal is { } refreshed)
+            {
+                var mapped = mappers.First(mapper => mapper.Providers.Contains(provider)).Map(entry.Provider, refreshed);
+                if (mapped.IsSuccess)
+                {
+                    var login = mapped.Value.Login;
+                    if (!await db.ExternalLogins.AnyAsync(
+                        linked => linked.AccountId == entry.AccountId && linked.Issuer == login.Issuer && linked.Subject == login.Subject, cancellationToken).ConfigureAwait(false))
+                    {
+                        LogOtherUser(logger, entry.Provider);
+                        return new ProviderSessionCheck(false);
+                    }
+
+                    sameUser = true;
+                }
+            }
+
             // Providers that rotate refresh tokens (Entra does) return a new one; keep it. A new ID token says what the provider
             // reports about the user now: those values replace the sign-in's from here on. Without one, the last ones stand.
             // Only claims the provider puts in every ID token: one that came from its userinfo endpoint isn't in this one.
             var refreshable = claimTypes.Where(provider.IdentityTokenClaims.Contains).ToList();
-            var latest = result.IdentityTokenPrincipal is not null && result.Principal is { } identity && refreshable.Count > 0
+            var latest = sameUser && result.Principal is { } identity && refreshable.Count > 0
                 ? refreshable.SelectMany(type => new[]
                     {
                         KeyValuePair.Create(type, (IReadOnlyList<string>)[.. identity.FindAll(type).Select(claim => claim.Value)]),
@@ -180,6 +200,9 @@ internal sealed partial class DatabaseProviderSessionChecks(
 
     [LoggerMessage(EventId = 8832, Level = LogLevel.Warning, Message = "Checking a session with provider {Provider} failed; the session continues and is checked again at its next refresh.")]
     private static partial void LogUnavailable(ILogger logger, string provider, Exception exception);
+
+    [LoggerMessage(EventId = 8836, Level = LogLevel.Warning, Message = "Provider {Provider} answered a session check with an ID token about another user; the session ends.")]
+    private static partial void LogOtherUser(ILogger logger, string provider);
 
     [LoggerMessage(EventId = 8833, Level = LogLevel.Warning, Message = "A session's refresh token for provider {Provider} can no longer be read; the session ends.")]
     private static partial void LogUnreadable(ILogger logger, string provider, Exception exception);
