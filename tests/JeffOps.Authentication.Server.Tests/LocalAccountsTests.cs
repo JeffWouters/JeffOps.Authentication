@@ -432,6 +432,22 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task A_sign_out_link_opened_from_outside_a_web_page_asks_first()
+    {
+        // Sec-Fetch-Site: none is the address bar, a bookmark, or a link opened from a mail program (review AUTHN-R5).
+        var host = await StartAsync();
+        await RegisterVerifiedAsync(host, "ada@example.com");
+        using var browser = new Browser(host);
+        await LoginAsync(browser, "ada@example.com", Password);
+        var tokens = await AuthorizeAsync(host, browser, "openid offline_access");
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "connect/endsession");
+        request.Headers.Add("Sec-Fetch-Site", "none");
+        (await browser.SendAsync(request)).Headers.Location!.OriginalString.ShouldStartWith("/account/logout");
+        (await host.RefreshAsync(tokens.RefreshToken!)).Status.ShouldBe(HttpStatusCode.OK);
+    }
+
+    [Fact]
     public async Task Sign_in_attempts_for_one_account_are_rate_limited()
     {
         var host = await StartAsync(new() { ["JeffOps:RateLimiting:SignInPerAccount:PermitLimit"] = "3" });
