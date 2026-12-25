@@ -137,7 +137,11 @@ internal sealed partial class DatabaseProviderSessionChecks(
             // Only claims the provider puts in every ID token: one that came from its userinfo endpoint isn't in this one.
             var refreshable = claimTypes.Where(provider.IdentityTokenClaims.Contains).ToList();
             var latest = result.IdentityTokenPrincipal is not null && result.Principal is { } identity && refreshable.Count > 0
-                ? refreshable.ToDictionary(type => type, type => (IReadOnlyList<string>)[.. identity.FindAll(type).Select(claim => claim.Value)], StringComparer.Ordinal)
+                ? refreshable.SelectMany(type => new[]
+                    {
+                        KeyValuePair.Create(type, (IReadOnlyList<string>)[.. identity.FindAll(type).Select(claim => claim.Value)]),
+                        KeyValuePair.Create(type + UpstreamIdentity.OverageSuffix, (IReadOnlyList<string>)(UpstreamIdentity.IsOverage(identity, type) ? ["true"] : [])),
+                    }).ToDictionary(StringComparer.Ordinal)
                 : secret.Claims;
             var kept = new ProviderSessionSecret(result.RefreshToken is { Length: > 0 } rotated ? rotated : secret.RefreshToken, latest);
             entry.Accepted(Protector.Protect(kept.Write()), nowMs);

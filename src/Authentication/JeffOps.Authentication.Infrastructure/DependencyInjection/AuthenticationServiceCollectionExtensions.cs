@@ -170,6 +170,23 @@ public static class AuthenticationServiceCollectionExtensions
                         return default;
                     })
                     .SetOrder(int.MinValue + 100_000));
+                // Discovery and the key set may be cached for five minutes (AUTHN-21): a new signing key is published an hour
+                // before it signs (Key Vault's ActivationDelay, the database's), so a cached key set never lacks the signer.
+                server.AddEventHandler<OpenIddictServerEvents.ApplyConfigurationResponseContext>(handler => handler
+                    .UseInlineHandler(context =>
+                    {
+                        Cacheable(context.Transaction, context.Response.Error);
+                        return default;
+                    })
+                    .SetOrder(OpenIddict.Server.AspNetCore.OpenIddictServerAspNetCoreHandlers.ProcessJsonResponse<OpenIddictServerEvents.ApplyConfigurationResponseContext>.Descriptor.Order - 1));
+                server.AddEventHandler<OpenIddictServerEvents.ApplyJsonWebKeySetResponseContext>(handler => handler
+                    .UseInlineHandler(context =>
+                    {
+                        Cacheable(context.Transaction, context.Response.Error);
+                        return default;
+                    })
+                    .SetOrder(OpenIddict.Server.AspNetCore.OpenIddictServerAspNetCoreHandlers.ProcessJsonResponse<OpenIddictServerEvents.ApplyJsonWebKeySetResponseContext>.Descriptor.Order - 1));
+
                 // A refresh token used again after the leeway: OpenIddict revokes its chain; the clients are told (AUTHN-10).
                 server.AddEventHandler<OpenIddictServerEvents.ValidateTokenContext>(handler => handler
                     .UseInlineHandler(async context =>
@@ -255,6 +272,7 @@ public static class AuthenticationServiceCollectionExtensions
         services.TryAddSingleton<BackchannelLogoutSender>();
         services.AddHostedService(provider => provider.GetRequiredService<BackchannelLogoutSender>());
         services.TryAddScoped<RefreshTokenReuse>();
+        services.TryAddSingleton<Application.Federation.ILoginFormTargets, ConfiguredLoginFormTargets>();
         services.AddHttpClient(ExternalTokenValidator.HttpClientName);
         services.TryAddSingleton<Application.Features.Grants.WorkloadIdentity.IExternalTokenValidator, ExternalTokenValidator>();
         services.AddDomainEventHandler<BackchannelLogoutNotifier>();
@@ -265,6 +283,16 @@ public static class AuthenticationServiceCollectionExtensions
         services.TryAddScoped<ISessionLogoutNotifier, BackchannelLogoutNotifier>();
 
         return new AuthenticationBuilder(services, configuration);
+    }
+
+    /// <summary>A successful discovery or key-set answer may be cached by anyone for five minutes.</summary>
+    private static void Cacheable(OpenIddictServerTransaction transaction, string? error)
+    {
+        if (error is null && Microsoft.AspNetCore.OpenIddictServerAspNetCoreHelpers.GetHttpRequest(transaction)?.HttpContext.Response is { } response)
+        {
+            response.Headers.CacheControl = "public, max-age=300";
+            response.Headers.Pragma = Microsoft.Extensions.Primitives.StringValues.Empty;
+        }
     }
 
     internal static void ApplyOptions(OpenIddictServerOptions server, TokenServerOptions options)

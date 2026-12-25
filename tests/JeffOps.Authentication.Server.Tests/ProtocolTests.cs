@@ -39,6 +39,22 @@ public sealed class DiscoveryTests
         key.GetProperty("kty").GetString().ShouldBe("RSA");
         key.TryGetProperty("d", out _).ShouldBeFalse("only public parameters are published");
     }
+
+    [Theory]
+    [InlineData(".well-known/openid-configuration")]
+    [InlineData(".well-known/jwks")]
+    public async Task Discovery_and_the_key_set_may_be_cached_for_five_minutes(string path)
+    {
+        await using var server = await TokenServerHost.StartAsync();
+
+        using var response = await server.Client.GetAsync(new Uri(path, UriKind.Relative), TestContext.Current.CancellationToken);
+
+        response.StatusCode.ShouldBe(HttpStatusCode.OK);
+        response.Headers.CacheControl.ShouldNotBeNull();
+        response.Headers.CacheControl.Public.ShouldBeTrue();
+        response.Headers.CacheControl.NoStore.ShouldBeFalse();
+        response.Headers.CacheControl.MaxAge.ShouldBe(TimeSpan.FromMinutes(5));
+    }
 }
 
 public sealed class ClientCredentialsTests

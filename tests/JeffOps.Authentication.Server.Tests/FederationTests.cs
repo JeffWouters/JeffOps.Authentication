@@ -786,6 +786,26 @@ public sealed class FederationTests
         response.Headers.GetValues("Content-Security-Policy").Single().ShouldContain("default-src 'none'");
     }
 
+    [Fact]
+    public async Task Without_tenant_providers_sign_in_forms_may_only_end_up_at_the_providers_and_the_clients()
+    {
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream, new()
+        {
+            ["JeffOps:TokenServer:Federation:OpenRegistration"] = "true",
+            ["JeffOps:TokenServer:Features:TenantOidc"] = "false",
+            ["JeffOps:TokenServer:Features:TenantSaml"] = "false",
+        });
+
+        var response = await downstream.Client.GetAsync(new Uri("account/login", UriKind.Relative), TestContext.Current.CancellationToken);
+
+        var policy = response.Headers.GetValues("Content-Security-Policy").Single();
+        policy.ShouldContain("form-action 'self' ");
+        policy.ShouldContain("https://upstream.test", customMessage: "the provider's authorization endpoint");
+        policy.ShouldContain("https://bff.test", customMessage: "a client's redirect URI");
+        policy.ShouldNotContain(" https:;", customMessage: "not any https origin");
+    }
+
     // Two products, each with its own registration at the provider: "time" signs in through "upstream", "tickets" through
     // "tickets-idp" only (not configured here, so nothing can satisfy it).
     private static Dictionary<string, string?> ProductClients() => new()
@@ -1405,6 +1425,25 @@ public sealed class UpstreamIdentityTests
         UpstreamIdentity.FromSignIn(signIn, new ClientDefinition { ClientId = "other" }, names).ShouldBeEmpty();
         var local = SignInPrincipal.Create(Guid.NewGuid(), AuthenticationStrength.Password, DateTimeOffset.UtcNow, names, "test", ClientProviders.Local, captured);
         UpstreamIdentity.FromSignIn(local, client, names).ShouldBeEmpty();
+    }
+
+    [Fact]
+    public void A_group_list_the_provider_left_out_reaches_the_client_as_overage_not_as_no_groups()
+    {
+        var names = ClaimNames.Default;
+        var overage = Provider(("_claim_names", "{\"groups\":\"src1\"}"), ("wids", "w1"));
+        UpstreamIdentity.IsOverage(overage, "groups").ShouldBeTrue();
+        UpstreamIdentity.IsOverage(overage, "wids").ShouldBeFalse();
+        UpstreamIdentity.IsOverage(Provider(("_claim_names", "not json")), "groups").ShouldBeFalse();
+        UpstreamIdentity.IsOverage(Provider(("groups", "g1"), ("_claim_names", "{\"groups\":\"src1\"}")), "groups").ShouldBeFalse();
+
+        var captured = UpstreamIdentity.Capture("entra-time", Login, overage, ["groups", "wids"]);
+        var signIn = SignInPrincipal.Create(Guid.NewGuid(), AuthenticationStrength.Password, DateTimeOffset.UtcNow, names, "test", "entra-time", captured);
+        var client = new ClientDefinition { ClientId = "time-web", ForwardUpstreamIdentity = true };
+        client.UpstreamClaims.Add("groups");
+
+        UpstreamIdentity.FromSignIn(signIn, client, names).Select(claim => $"{claim.Type}={claim.Value}").ShouldBe(
+            ["idp=entra-time", $"idp_iss={Login.Issuer}", $"idp_sub={Login.Subject}", "groups_overage=true"], ignoreOrder: true);
     }
 
     [Fact]

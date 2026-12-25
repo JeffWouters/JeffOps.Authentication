@@ -44,7 +44,7 @@ public sealed partial class Device
     {
         if (HttpContext is { Response.HasStarted: false } http)
         {
-            http.Response.Headers.ContentSecurityPolicy = Login.ContentSecurityPolicy;
+            http.Response.Headers.ContentSecurityPolicy = Login.ContentSecurityPolicyFor(http);
             http.Response.Headers.CacheControl = "no-store";
         }
 

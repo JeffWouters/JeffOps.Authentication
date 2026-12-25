@@ -25,6 +25,33 @@ public static class UpstreamIdentity
     /// <summary>The claim with the user's subject at the provider, as this server links logins (lowercase).</summary>
     public const string SubjectClaim = "idp_sub";
 
+    /// <summary>
+    /// Added to a claim type the provider left out because there were too many values (Entra's group overage: more than 200
+    /// groups, <c>_claim_names</c> points to Graph instead): <c>groups_overage</c> = <c>true</c> tells the client the list is
+    /// missing, not empty (AUTHN-21). Forwarded wherever its claim type is.
+    /// </summary>
+    public const string OverageSuffix = "_overage";
+
+    /// <summary>Whether <paramref name="providerClaims"/> left <paramref name="claimType"/> out for having too many values.</summary>
+    public static bool IsOverage(ClaimsPrincipal providerClaims, string claimType)
+    {
+        ArgumentNullException.ThrowIfNull(providerClaims);
+        if (providerClaims.FindFirst(claimType) is not null || providerClaims.FindFirst("_claim_names")?.Value is not { Length: > 0 } names)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(names);
+            return document.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object && document.RootElement.TryGetProperty(claimType, out _);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>In the sign-in cookie the upstream claims carry this prefix, so nothing mistakes them for the session's own.</summary>
     private const string SignInPrefix = "jeffops:upstream:";
 
@@ -71,6 +98,11 @@ public static class UpstreamIdentity
             {
                 yield return new Claim(SignInPrefix + type, claim.Value, claim.ValueType);
             }
+
+            if (IsOverage(providerClaims, type))
+            {
+                yield return new Claim(SignInPrefix + type + OverageSuffix, "true");
+            }
         }
     }
 
@@ -102,7 +134,7 @@ public static class UpstreamIdentity
             claims.Add(new Claim(SubjectClaim, subject));
         }
 
-        foreach (var type in Allowed(client, names))
+        foreach (var type in Allowed(client, names).SelectMany(WithOverage))
         {
             claims.AddRange(signIn.FindAll(SignInPrefix + type).Select(claim => new Claim(type, claim.Value, claim.ValueType)));
         }
@@ -133,7 +165,7 @@ public static class UpstreamIdentity
             claims.AddRange(stored.FindAll(claim => claim.Type is IssuerClaim or SubjectClaim).Select(claim => new Claim(claim.Type, claim.Value)));
         }
 
-        foreach (var type in Allowed(client, names))
+        foreach (var type in Allowed(client, names).SelectMany(WithOverage))
         {
             claims.AddRange(stored.FindAll(type).Select(claim => new Claim(type, claim.Value, claim.ValueType)));
         }
@@ -171,7 +203,7 @@ public static class UpstreamIdentity
             return upstream;
         }
 
-        var allowed = Allowed(client, names).ToHashSet(StringComparer.Ordinal);
+        var allowed = Allowed(client, names).SelectMany(WithOverage).ToHashSet(StringComparer.Ordinal);
         var refreshed = upstream.Where(claim => !latest.ContainsKey(claim.Type)).ToList();
         foreach (var (type, values) in latest)
         {
@@ -187,6 +219,8 @@ public static class UpstreamIdentity
     /// <summary>The values of the provider's <paramref name="claimType"/> the sign-in cookie kept.</summary>
     public static IEnumerable<string> SignInValues(ClaimsPrincipal? signIn, string claimType) =>
         signIn?.FindAll(SignInPrefix + claimType).Select(claim => claim.Value) ?? [];
+
+    private static IEnumerable<string> WithOverage(string type) => [type, type + OverageSuffix];
 
     internal static bool Forwards(string? provider) =>
         !string.IsNullOrEmpty(provider) && provider != ClientProviders.Local && !TenantProviderNames.IsTenantProvider(provider);
