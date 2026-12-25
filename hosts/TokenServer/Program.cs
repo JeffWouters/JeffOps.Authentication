@@ -1,4 +1,3 @@
-using System.Threading.RateLimiting;
 using JeffOps.Authentication.Endpoints;
 using JeffOps.Authentication.Federation.Entra;
 using JeffOps.Authentication.Infrastructure.DependencyInjection;
@@ -41,26 +40,13 @@ builder.Services.AddAuthentication()
 // Per-client-address throttling of everything but the health probe, before anything reads a request body: requests refused as
 // malformed (UseJeffOpsMalformedForms) cost a permit too.
 var permitsPerMinute = builder.Configuration.GetValue("Host:RateLimit:PermitsPerMinute", 120);
-builder.Services.AddRateLimiter(options =>
-{
-    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
-        context.Request.Path.StartsWithSegments("/health")
-            ? RateLimitPartition.GetNoLimiter("probes")
-            : RateLimitPartition.GetTokenBucketLimiter(context.Connection.RemoteIpAddress?.ToString() ?? "unknown", _ => new TokenBucketRateLimiterOptions
-            {
-                TokenLimit = permitsPerMinute,
-                TokensPerPeriod = permitsPerMinute,
-                ReplenishmentPeriod = TimeSpan.FromMinutes(1),
-                QueueLimit = 0,
-            }));
-});
+builder.Services.AddJeffOpsAddressRateLimiter(permitsPerMinute, "/health");
 
 var app = builder.Build();
 
 app.UseJeffOpsSecurity();
 app.UseRateLimiter();
-app.UseJeffOpsMalformedForms();
+app.UseJeffOpsMalformedForms(options => options.RefuseMultipart = true);
 app.UseAuthentication();
 app.UseAuthorization();
 app.UseAntiforgery();

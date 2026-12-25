@@ -177,9 +177,13 @@
           "xunit.v3.runner.common": "[4.0.2]"
         }
       },
+      "jeffops.authentication.abstractions": {
+        "type": "Project"
+      },
       "jeffops.security.aspnetcore": {
         "type": "Project",
         "dependencies": {
+          "JeffOps.Authentication.Abstractions": "[0.1.0-alpha, )",
           "Microsoft.AspNetCore.DataProtection.StackExchangeRedis": "[10.0.13, )"
         }
       },

@@ -675,7 +675,7 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
         (await login.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken)).GetProperty("code").GetString().ShouldBe("email_not_verified");
     }
 
-    private async Task<TokenServerHost> StartAsync(Dictionary<string, string?>? overrides = null, bool enabled = true)
+    private async Task<TokenServerHost> StartAsync(Dictionary<string, string?>? overrides = null, bool enabled = true, bool malformedForms = true)
     {
         var settings = new Dictionary<string, string?>
         {
@@ -705,8 +705,25 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
                     .UseTestDatabase(_database);
             },
             cookieSignIn: true,
-            map: app => app.MapJeffOpsLocalAccounts());
+            map: app => app.MapJeffOpsLocalAccounts(),
+            malformedForms: malformedForms);
         return _host;
+    }
+
+    [Fact]
+    public async Task A_sign_in_form_that_can_t_be_read_is_a_400_and_still_costs_an_address_permit()
+    {
+        // Without the host's malformed-form middleware: the sign-in limit's own read of the form is guarded.
+        var host = await StartAsync(new() { ["JeffOps:RateLimiting:SignInPerAddress:PermitLimit"] = "2" }, malformedForms: false);
+
+        var statuses = new List<HttpStatusCode>();
+        for (var i = 0; i < 3; i++)
+        {
+            using var content = new StringContent(string.Join('&', Enumerable.Range(0, 1025).Select(n => $"f{n}=x")), Encoding.ASCII, "application/x-www-form-urlencoded");
+            statuses.Add((await host.Client.PostAsync(new Uri("account/local/login", UriKind.Relative), content, TestContext.Current.CancellationToken)).StatusCode);
+        }
+
+        statuses.ShouldBe([HttpStatusCode.BadRequest, HttpStatusCode.BadRequest, HttpStatusCode.TooManyRequests]);
     }
 
     private async Task<Guid> RegisterVerifiedAsync(TokenServerHost host, string email)

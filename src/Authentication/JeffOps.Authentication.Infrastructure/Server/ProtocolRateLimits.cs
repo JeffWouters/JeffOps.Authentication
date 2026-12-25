@@ -34,7 +34,7 @@ internal static class ProtocolRateLimits
 
                 // The address first, before the body is read: a malformed request costs a permit like any other.
                 var wait = TimeSpan.Zero;
-                if (options.Enabled && !limiter.TryAcquire(options.ProtocolPerAddress, RateLimitPartitions.For("protocol-address", http.HttpContext.Connection.RemoteIpAddress?.ToString()), out wait))
+                if (options.Enabled && !limiter.TryAcquire(options.ProtocolPerAddress, RateLimitPartitions.For("protocol-address", ClientAddressPartition.Key(http.HttpContext.Connection.RemoteIpAddress)), out wait))
                 {
                     await TooManyAsync(response, wait).ConfigureAwait(false);
                     context.HandleRequest();

@@ -91,7 +91,22 @@ public sealed class MalformedRequestTests
     [Theory]
     [MemberData(nameof(AnonymousPostEndpoints))]
     public async Task A_cut_off_multipart_body_is_refused_without_an_error(string path, bool malformedForms) =>
-        await AssertRefusedAsync(path, TruncatedMultipart(), malformedForms);
+        await AssertRefusedAsync(path, TruncatedMultipart(), malformedForms, expected: malformedForms ? HttpStatusCode.UnsupportedMediaType : HttpStatusCode.BadRequest);
+
+    [Theory]
+    [MemberData(nameof(AnonymousPostEndpoints))]
+    public async Task With_multipart_allowed_a_cut_off_body_is_still_a_400(string path, bool malformedForms) =>
+        await AssertRefusedAsync(path, TruncatedMultipart(), malformedForms, refuseMultipart: false);
+
+    [Theory]
+    [InlineData("connect/token")]
+    [InlineData("account/login")]
+    [InlineData("signin/callback/upstream")]
+    public async Task A_host_that_takes_no_uploads_refuses_any_multipart_unread(string path)
+    {
+        using var content = new MultipartFormDataContent("whole") { { new StringContent("svc"), "client_id" } };
+        await AssertRefusedAsync(path, content, malformedForms: true, expected: HttpStatusCode.UnsupportedMediaType);
+    }
 
     [Fact]
     public async Task A_malformed_form_is_refused_with_the_protocol_rate_limits_off() =>
@@ -186,15 +201,21 @@ public sealed class MalformedRequestTests
         return content;
     }
 
-    private static async Task AssertRefusedAsync(string path, HttpContent content, bool malformedForms, Dictionary<string, string?>? extra = null)
+    private static async Task AssertRefusedAsync(
+        string path,
+        HttpContent content,
+        bool malformedForms,
+        Dictionary<string, string?>? extra = null,
+        HttpStatusCode expected = HttpStatusCode.BadRequest,
+        bool refuseMultipart = true)
     {
         var logs = new LevelledLogs();
-        await using var host = await StartAsync(logs, malformedForms, extra);
+        await using var host = await StartAsync(logs, malformedForms, extra, refuseMultipart: refuseMultipart);
         using (content)
         {
             var response = await host.Client.PostAsync(new Uri(path, UriKind.Relative), content, TestContext.Current.CancellationToken);
 
-            response.StatusCode.ShouldBe(HttpStatusCode.BadRequest, await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+            response.StatusCode.ShouldBe(expected, await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         }
 
         logs.Errors.ShouldBeEmpty();
@@ -206,7 +227,8 @@ public sealed class MalformedRequestTests
         bool malformedForms = true,
         Dictionary<string, string?>? extra = null,
         Action<WebApplicationBuilder>? configure = null,
-        Action<WebApplication>? first = null) =>
+        Action<WebApplication>? first = null,
+        bool refuseMultipart = true) =>
         TokenServerHost.StartAsync(
             new Dictionary<string, string?>(extra ?? [])
             {
@@ -223,7 +245,8 @@ public sealed class MalformedRequestTests
                 configure?.Invoke(builder);
             },
             malformedForms: malformedForms,
-            first: first);
+            first: first,
+            refuseMultipart: refuseMultipart);
     /// <summary>Every log row with its level and whether it carries an exception.</summary>
     private sealed class LevelledLogs : ILoggerProvider
     {

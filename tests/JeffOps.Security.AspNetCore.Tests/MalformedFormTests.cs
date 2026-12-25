@@ -53,6 +53,34 @@ public sealed class MalformedFormTests
     }
 
     [Fact]
+    public async Task A_host_that_takes_no_uploads_refuses_multipart_unread()
+    {
+        var logs = new LevelledLogs();
+        await using var app = await StartAsync(logs, refuseMultipart: true);
+
+        var cut = await PostAsync(app, "/form", TruncatedMultipart());
+        using var whole = new MultipartFormDataContent("whole") { { new StringContent("1"), "a" } };
+        var complete = await PostAsync(app, "/form", whole);
+
+        cut.StatusCode.ShouldBe(HttpStatusCode.UnsupportedMediaType);
+        complete.StatusCode.ShouldBe(HttpStatusCode.UnsupportedMediaType);
+        ShouldCarrySecurityHeaders(cut, https: true);
+        logs.WarningsOrExceptions.ShouldBeEmpty();
+        logs.Has(9403).ShouldBeTrue("one Debug line per refusal");
+    }
+
+    [Fact]
+    public async Task With_multipart_allowed_a_whole_multipart_form_reaches_the_endpoint()
+    {
+        await using var app = await StartAsync(new LevelledLogs());
+        using var whole = new MultipartFormDataContent("whole") { { new StringContent("1"), "a" }, { new StringContent("2"), "b" } };
+
+        var response = await PostAsync(app, "/form", whole);
+
+        response.StatusCode.ShouldBe(HttpStatusCode.OK);
+        (await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken)).ShouldBe("2");
+    }
+    [Fact]
     public async Task A_client_that_goes_away_mid_form_gets_no_answer_and_leaves_no_error()
     {
         var logs = new LevelledLogs();
@@ -192,12 +220,12 @@ public sealed class MalformedFormTests
         return builder;
     }
 
-    private static WebApplication Pipeline(WebApplication app, bool malformedForms = true)
+    private static WebApplication Pipeline(WebApplication app, bool malformedForms = true, bool refuseMultipart = false)
     {
         app.UseJeffOpsSecurity();
         if (malformedForms)
         {
-            app.UseJeffOpsMalformedForms();
+            app.UseJeffOpsMalformedForms(options => options.RefuseMultipart = refuseMultipart);
         }
 
         app.MapPost("/form", async Task<string> (HttpContext context) => (await context.Request.ReadFormAsync(context.RequestAborted)).Count.ToString(System.Globalization.CultureInfo.InvariantCulture))
@@ -216,11 +244,11 @@ public sealed class MalformedFormTests
         return app;
     }
 
-    private static async Task<WebApplication> StartAsync(LevelledLogs logs, bool malformedForms = true)
+    private static async Task<WebApplication> StartAsync(LevelledLogs logs, bool malformedForms = true, bool refuseMultipart = false)
     {
         var builder = Builder(logs);
         builder.WebHost.UseTestServer();
-        var app = Pipeline(builder.Build(), malformedForms);
+        var app = Pipeline(builder.Build(), malformedForms, refuseMultipart);
         await app.StartAsync(TestContext.Current.CancellationToken);
         return app;
     }

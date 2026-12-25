@@ -77,7 +77,8 @@ internal sealed class TokenServerHost : IAsyncDisposable
         bool cookieSignIn = false,
         Action<WebApplication>? map = null,
         bool malformedForms = true,
-        Action<WebApplication>? first = null)
+        Action<WebApplication>? first = null,
+        bool refuseMultipart = true)
     {
         var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
         var tenants = new FakeTenantDirectory();
@@ -88,7 +89,7 @@ internal sealed class TokenServerHost : IAsyncDisposable
             : TestDatabase.SqliteFile("auth");
         try
         {
-            return await StartAsync(connectionString, time, tenants, overrides, environment, configure, cookieSignIn, map, malformedForms, first);
+            return await StartAsync(connectionString, time, tenants, overrides, environment, configure, cookieSignIn, map, malformedForms, first, refuseMultipart);
         }
         catch
         {
@@ -108,7 +109,8 @@ internal sealed class TokenServerHost : IAsyncDisposable
         bool cookieSignIn,
         Action<WebApplication>? map,
         bool malformedForms,
-        Action<WebApplication>? first)
+        Action<WebApplication>? first,
+        bool refuseMultipart)
     {
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { EnvironmentName = environment });
         builder.WebHost.UseTestServer();
@@ -171,7 +173,7 @@ internal sealed class TokenServerHost : IAsyncDisposable
         // Where Authn's host has it: before anything reads a form. Off for tests of the token server's own handling.
         if (malformedForms)
         {
-            app.UseJeffOpsMalformedForms();
+            app.UseJeffOpsMalformedForms(options => options.RefuseMultipart = refuseMultipart);
         }
 
         app.UseAuthentication();

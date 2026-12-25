@@ -15,8 +15,8 @@ namespace JeffOps.Security.AspNetCore;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Multipart bodies are not read here: an endpoint may stream them section by section. A host that takes no uploads keeps
-/// them small with <c>FormOptions.MultipartBodyLengthLimit</c> and the server's request body limit.
+/// Multipart bodies are not read here: an endpoint may stream them section by section. A host that takes no uploads refuses
+/// them (<see cref="MalformedFormOptions.RefuseMultipart"/>).
 /// </para>
 /// <para>
 /// Refusals are cheap but not free: they are limited only by a rate limiter in front of this middleware (a global
@@ -33,13 +33,24 @@ public static partial class MalformedFormExtensions
     /// Register after rate limiting (a malformed request costs a permit) and before anything that reads a form
     /// (authentication, antiforgery, endpoints).
     /// </summary>
-    public static IApplicationBuilder UseJeffOpsMalformedForms(this IApplicationBuilder app)
+    public static IApplicationBuilder UseJeffOpsMalformedForms(this IApplicationBuilder app, Action<MalformedFormOptions>? configure = null)
     {
         ArgumentNullException.ThrowIfNull(app);
 
+        var options = new MalformedFormOptions();
+        configure?.Invoke(options);
         var logger = app.ApplicationServices.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(MalformedFormExtensions).FullName!);
         return app.Use(async (context, next) =>
         {
+            if (options.RefuseMultipart && IsMultipartForm(context.Request))
+            {
+                // Not read at all: no route of the host takes one, and a cut-off one would fail wherever it is read.
+                Log.RefusedMultipart(logger);
+                context.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+                context.Response.Headers.CacheControl = "no-store";
+                return;
+            }
+
             if (IsUrlEncodedForm(context.Request))
             {
                 switch (await ReadFormAsync(context).ConfigureAwait(false))
@@ -87,9 +98,13 @@ public static partial class MalformedFormExtensions
         }
     }
 
-    private static bool IsUrlEncodedForm(HttpRequest request) =>
+    private static bool IsUrlEncodedForm(HttpRequest request) => HasMediaType(request, "application/x-www-form-urlencoded");
+
+    private static bool IsMultipartForm(HttpRequest request) => HasMediaType(request, "multipart/form-data");
+
+    private static bool HasMediaType(HttpRequest request, string mediaType) =>
         MediaTypeHeaderValue.TryParse(request.ContentType, out var type)
-        && type.MediaType.Equals("application/x-www-form-urlencoded", StringComparison.OrdinalIgnoreCase);
+        && type.MediaType.Equals(mediaType, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The client went away while its form was read: nothing to answer.</summary>
     internal const int Aborted = 0;
@@ -101,5 +116,18 @@ public static partial class MalformedFormExtensions
 
         [LoggerMessage(EventId = 9402, Level = LogLevel.Debug, Message = "The client went away while its form was read.")]
         public static partial void Aborted(ILogger logger);
+
+        [LoggerMessage(EventId = 9403, Level = LogLevel.Debug, Message = "Refused a multipart form with 415: this host takes none.")]
+        public static partial void RefusedMultipart(ILogger logger);
     }
+}
+
+/// <summary>Options of <see cref="MalformedFormExtensions.UseJeffOpsMalformedForms"/>.</summary>
+public sealed class MalformedFormOptions
+{
+    /// <summary>
+    /// Answers 415 to every <c>multipart/form-data</c> request without reading its body. For a host with no route that
+    /// takes an upload: a multipart body is otherwise read wherever a route reads its form, unguarded. Default: false.
+    /// </summary>
+    public bool RefuseMultipart { get; set; }
 }
