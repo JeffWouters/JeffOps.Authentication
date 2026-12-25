@@ -107,7 +107,7 @@ public sealed class TokenServerOptions
     /// </summary>
     public TimeSpan PruneInterval { get; set; } = TimeSpan.FromHours(1);
 
-    /// <summary>Deleting accounts nobody uses any more. Off by default.</summary>
+    /// <summary>Deleting accounts that never received access, or nobody uses any more. Off by default.</summary>
     public InactiveAccountOptions InactiveAccounts { get; } = new();
 
     /// <summary>
@@ -354,19 +354,56 @@ public sealed class FederatedCredential
 }
 
 /// <summary>
-/// Deleting accounts that haven't signed in or used their tokens for a long time (<see cref="Domain.Accounts.Account.LastActiveAt"/>).
-/// The user is told <see cref="WarnBefore"/> ahead (a user notification of kind <c>account.deletion_scheduled</c>, which the
-/// host delivers, for example by email), and any sign-in cancels it. Accounts that can't be deleted (the only administrator of
-/// a tenant, an account an organization provisions) are kept.
+/// Deleting accounts nobody uses, by two rules, each off by default:
+/// <list type="bullet">
+/// <item>accounts that never received access (<see cref="Domain.Accounts.Account.AccessSeenAt"/>) go
+/// <see cref="DeleteWithoutAccessAfter"/> after they were created, without notice;</item>
+/// <item>accounts that haven't signed in or used their tokens for a long time (<see cref="Domain.Accounts.Account.LastActiveAt"/>,
+/// <see cref="DeleteAfter"/> or <see cref="DeleteAfterMonths"/>) go after a notice <see cref="WarnBefore"/> ahead, which the host's
+/// <see cref="Abstractions.IAccountDeletionNotifier"/> delivers (without one, this rule doesn't run); any sign-in cancels it.</item>
+/// </list>
+/// Accounts that can't be deleted (the only administrator of a tenant, an account an organization provisions) are kept.
 /// </summary>
 public sealed class InactiveAccountOptions
 {
-    /// <summary>Delete accounts inactive this long, for example <c>395.00:00:00</c> (13 months). Null (the default): never.</summary>
+    /// <summary>
+    /// Delete accounts that never received access this long after they were created, without notice, for example
+    /// <c>30.00:00:00</c>. Null (the default): never.
+    /// </summary>
+    public TimeSpan? DeleteWithoutAccessAfter { get; set; }
+
+    /// <summary>Delete accounts inactive this long, for example <c>395.00:00:00</c>. Null (the default): never.</summary>
     public TimeSpan? DeleteAfter { get; set; }
+
+    /// <summary>
+    /// Delete accounts inactive this many calendar months, for example <c>13</c>; instead of <see cref="DeleteAfter"/>, not with
+    /// it. Null (the default): never.
+    /// </summary>
+    public int? DeleteAfterMonths { get; set; }
 
     /// <summary>How long before the deletion the user is told. Default: 30 days.</summary>
     public TimeSpan WarnBefore { get; set; } = TimeSpan.FromDays(30);
 
     /// <summary>How often each instance looks for inactive accounts. Default: 1 hour.</summary>
     public TimeSpan CheckInterval { get; set; } = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// The notice's text by language (<c>en</c>, <c>nl</c>, …), each with a <c>{date}</c> placeholder for the deletion date,
+    /// written in that language. The notice carries every text, in this order. None: a short English text.
+    /// </summary>
+    public IDictionary<string, string> NoticeTexts { get; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Whether inactive accounts with access are deleted (<see cref="DeleteAfter"/> or <see cref="DeleteAfterMonths"/>).</summary>
+    public bool DeletesInactive => DeleteAfter is not null || DeleteAfterMonths is not null;
+
+    /// <summary>Whether either rule is on.</summary>
+    public bool Enabled => DeletesInactive || DeleteWithoutAccessAfter is not null;
+
+    /// <summary>An account last active at or before this moment is due for deletion at <paramref name="at"/>.</summary>
+    public DateTimeOffset InactiveCutoff(DateTimeOffset at) =>
+        DeleteAfterMonths is { } months ? at.AddMonths(-months) : at - (DeleteAfter ?? throw new InvalidOperationException("No inactivity rule is set."));
+
+    /// <summary>When an account last active at <paramref name="lastActiveAt"/> is due, at the earliest.</summary>
+    public DateTimeOffset DueAt(DateTimeOffset lastActiveAt) =>
+        DeleteAfterMonths is { } months ? lastActiveAt.AddMonths(months) : lastActiveAt + (DeleteAfter ?? throw new InvalidOperationException("No inactivity rule is set."));
 }

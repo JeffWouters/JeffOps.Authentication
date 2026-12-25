@@ -451,6 +451,7 @@ public static class TenancyServiceCollectionExtensions
         services.TryAddScoped<IInvitationRepository, InvitationRepository>();
         services.TryAddScoped<ITenancyUnitOfWork, TenancyUnitOfWork>();
         services.TryAddEnumerable(ServiceDescriptor.Scoped<IAccountDataEraser, TenancyAccountData>());
+        services.TryAddEnumerable(ServiceDescriptor.Scoped<IAccountAccessEvidence, TenancyAccountData>());
         services.TryAddScoped<MembershipJoin>();
 
         // Tenancy is the source of truth for memberships, whichever module was added first.

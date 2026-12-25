@@ -118,7 +118,12 @@ public sealed class StartSessionHandler(
             }, cancellationToken).ConfigureAwait(false);
         }
 
-        if (account.RecordActivity(time.GetUtcNow()))
+        // A client gets a code (and with it tokens) for this sign-in: the account has received access, which keeps it from the
+        // deletion of accounts that never did (InactiveAccounts.DeleteWithoutAccessAfter). Authn's own pages sign in with
+        // the sign-in cookie only and never come here.
+        var accessed = command.ClientId is not null && account.RecordAccess(time.GetUtcNow());
+        var active = account.RecordActivity(time.GetUtcNow());
+        if (active || accessed)
         {
             await unitOfWork.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         }

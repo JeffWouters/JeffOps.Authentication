@@ -4,9 +4,11 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using JeffOps.Authentication.Abstractions.Contracts;
 using JeffOps.Authentication.Abstractions.Messaging;
-using JeffOps.Authentication.Abstractions.Notifications;
+using JeffOps.Authentication.Application.Abstractions;
 using JeffOps.Authentication.Application.Features.Accounts;
 using JeffOps.Authentication.SharedKernel.Handlers;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OpenIddict.Abstractions;
 
@@ -68,27 +70,217 @@ public sealed class AccountDeletionTests
         (await server.FindAccountAsync("user@example.com")).ShouldBeNull();
     }
 
+    // ---- Unused accounts (InactiveAccounts) ------------------------------------------------------------------------------
+
+    private const string En = "Your SeQontrol sign-in account will be deleted on {date} because you have not signed in for 13 months. Sign in once before then to keep it.";
+    private const string Nl = "Je SeQontrol-inlogaccount wordt op {date} verwijderd omdat je 13 maanden niet hebt ingelogd. Log vóór die datum één keer in om het te houden.";
+
+    /// <summary>Authn's rules: no access, deleted 30 days after creation; access but unused 13 months, deleted after 14 days' notice.</summary>
+    private static Dictionary<string, string?> Rules(bool withAccessRule = true)
+    {
+        var rules = new Dictionary<string, string?>
+        {
+            ["JeffOps:TokenServer:InactiveAccounts:DeleteWithoutAccessAfter"] = "30.00:00:00",
+            ["JeffOps:TokenServer:InactiveAccounts:WarnBefore"] = "14.00:00:00",
+            ["JeffOps:TokenServer:InactiveAccounts:NoticeTexts:en"] = En,
+            ["JeffOps:TokenServer:InactiveAccounts:NoticeTexts:nl"] = Nl,
+        };
+        if (withAccessRule)
+        {
+            rules["JeffOps:TokenServer:InactiveAccounts:DeleteAfterMonths"] = "13";
+        }
+
+        return rules;
+    }
+
+    /// <summary>A server whose passes run only when a test sweeps, not on the background timer that advancing the clock would fire.</summary>
+    private static Task<TokenServerHost> StartSweepingAsync(Dictionary<string, string?> settings, ConcurrentQueue<AccountDeletionNotice>? notices, Action<WebApplicationBuilder>? configure = null) =>
+        TokenServerHost.StartAsync(settings, configure: builder =>
+        {
+            if (notices is not null)
+            {
+                builder.Services.AddSingleton<IAccountDeletionNotifier>(new NoticeRecorder(notices));
+            }
+
+            builder.Services.Remove(builder.Services.Single(service => service.ImplementationType == typeof(Infrastructure.Server.InactiveAccountMaintenance)));
+            configure?.Invoke(builder);
+        });
+
+    [Fact]
+    public async Task An_account_that_never_received_access_is_deleted_30_days_after_it_was_created_without_notice()
+    {
+        var notices = new ConcurrentQueue<AccountDeletionNotice>();
+        var events = new ConcurrentQueue<AccountDeletedEvent>();
+        await using var server = await StartSweepingAsync(Rules(), notices, builder =>
+            builder.Services.AddSingleton<IIntegrationEventHandler<AccountDeletedEvent>>(new Recorder(events)));
+        var unused = await server.CreateAccountAsync("unused@example.com");
+        var used = await server.CreateAccountAsync("used@example.com");
+        await server.SignInAsync(used.Id);
+
+        // What a sign-in at a provider leaves behind, without any client getting a code: its session there.
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<Application.Federation.IExternalSessions>()
+                .RecordAsync("entra", "provider-session", unused.Id, "sid-unused", server.Time.GetUtcNow().AddHours(12), TestContext.Current.CancellationToken);
+        }
+
+        // Day 29, and a second short of day 30: kept.
+        server.Time.Advance(TimeSpan.FromDays(29));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 0));
+        server.Time.Advance(TimeSpan.FromDays(1) - TimeSpan.FromSeconds(1));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 0));
+
+        // Day 30: gone, and everything about it; the account that signed in to a client stays.
+        server.Time.Advance(TimeSpan.FromSeconds(1));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 1));
+        (await server.FindAccountAsync("unused@example.com")).ShouldBeNull();
+        (await server.FindAccountAsync("used@example.com"))!.AccessSeenAt.ShouldNotBeNull();
+        await using (var scope = server.Services.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<Infrastructure.Persistence.AuthenticationDbContext>();
+            (await db.ExternalSessions.CountAsync(session => session.AccountId == unused.Id, TestContext.Current.CancellationToken)).ShouldBe(0);
+            (await db.ExternalLogins.CountAsync(login => login.AccountId == unused.Id, TestContext.Current.CancellationToken)).ShouldBe(0);
+        }
+
+        notices.ShouldBeEmpty("no notice for an account that never received access");
+        events.Select(deletion => (deletion.AccountId, deletion.Reason)).ShouldBe([(unused.Id, AccountDeletionReasons.NoAccess)]);
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 0));
+    }
+
+    [Fact]
+    public async Task An_account_a_module_gave_access_is_kept_and_counts_as_having_received_access()
+    {
+        var withAccess = new HashSet<Guid>();
+        await using var server = await StartSweepingAsync(Rules(), new(), builder =>
+            builder.Services.AddScoped<Application.Abstractions.IAccountAccessEvidence>(_ => new Evidence(withAccess)));
+        var member = await server.CreateAccountAsync("member@example.com");
+        withAccess.Add(member.Id);
+
+        server.Time.Advance(TimeSpan.FromDays(30));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 0));
+        (await server.FindAccountAsync("member@example.com"))!.AccessSeenAt.ShouldNotBeNull();
+
+        // Membership ended: it received access once, so only the inactivity rule applies to it now.
+        withAccess.Clear();
+        server.Time.Advance(TimeSpan.FromDays(1));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 0));
+        (await server.FindAccountAsync("member@example.com")).ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task An_account_unused_for_13_months_is_told_once_14_days_ahead_then_deleted()
+    {
+        var notices = new ConcurrentQueue<AccountDeletionNotice>();
+        await using var server = await StartSweepingAsync(Rules(), notices);
+        var account = await server.CreateAccountAsync("idle@example.com");
+        await server.SignInAsync(account.Id);
+        var lastActive = server.Time.GetUtcNow();
+        var due = lastActive.AddMonths(13);
+
+        // 15 days ahead: nothing yet. 14 days ahead: told, in English and Dutch, of the date.
+        server.Time.SetUtcNow(due - TimeSpan.FromDays(15));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 0));
+        server.Time.SetUtcNow(due - TimeSpan.FromDays(14));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(1, 0, 0, 0));
+        var notice = notices.ShouldHaveSingleItem();
+        notice.AccountId.ShouldBe(account.Id);
+        notice.Email.ShouldBe("idle@example.com");
+        notice.DeletesOn.ShouldBe(DateOnly.FromDateTime(due.UtcDateTime));
+        notice.Texts.Select(text => text.Key).ShouldBe(["en", "nl"]);
+        notice.Texts[0].Value.ShouldBe(En.Replace("{date}", DateOnly.FromDateTime(due.UtcDateTime).ToString("d MMMM yyyy", System.Globalization.CultureInfo.GetCultureInfo("en")), StringComparison.Ordinal));
+        notice.Texts[1].Value.ShouldBe(Nl.Replace("{date}", DateOnly.FromDateTime(due.UtcDateTime).ToString("d MMMM yyyy", System.Globalization.CultureInfo.GetCultureInfo("nl")), StringComparison.Ordinal));
+        notice.Texts[1].Value.ShouldNotContain("{date}");
+
+        // Once per period: later passes tell no one again.
+        server.Time.Advance(TimeSpan.FromHours(2));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 0));
+        notices.Count.ShouldBe(1);
+
+        // 13 months less a day: still there. 13 months: gone.
+        server.Time.SetUtcNow(due - TimeSpan.FromDays(1));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 0));
+        (await server.FindAccountAsync("idle@example.com")).ShouldNotBeNull();
+        server.Time.SetUtcNow(due);
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 1, 0, 0));
+        (await server.FindAccountAsync("idle@example.com")).ShouldBeNull();
+        notices.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task One_sign_in_after_the_notice_keeps_the_account()
+    {
+        var notices = new ConcurrentQueue<AccountDeletionNotice>();
+        await using var server = await StartSweepingAsync(Rules(), notices);
+        var account = await server.CreateAccountAsync("returning@example.com");
+        await server.SignInAsync(account.Id);
+        var due = server.Time.GetUtcNow().AddMonths(13);
+
+        server.Time.SetUtcNow(due - TimeSpan.FromDays(14));
+        (await SweepAsync(server)).Warned.ShouldBe(1);
+        server.Time.Advance(TimeSpan.FromDays(3));
+        await server.SignInAsync(account.Id);
+
+        server.Time.SetUtcNow(due + TimeSpan.FromDays(1));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 0));
+        var kept = (await server.FindAccountAsync("returning@example.com")).ShouldNotBeNull();
+        kept.DeletionNoticeSentAt.ShouldBeNull();
+        kept.DeletionWarnedAt.ShouldBeNull();
+        notices.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Two_instances_at_once_tell_a_user_once_and_delete_an_account_once()
+    {
+        var notices = new ConcurrentQueue<AccountDeletionNotice>();
+        var events = new ConcurrentQueue<AccountDeletedEvent>();
+        await using var server = await StartSweepingAsync(Rules(), notices, builder =>
+            builder.Services.AddSingleton<IIntegrationEventHandler<AccountDeletedEvent>>(new Recorder(events)));
+        var unused = await server.CreateAccountAsync("unused@example.com");
+        var idle = await server.CreateAccountAsync("idle@example.com");
+        await server.SignInAsync(idle.Id);
+        var due = server.Time.GetUtcNow().AddMonths(13);
+
+        server.Time.Advance(TimeSpan.FromDays(30));
+        var first = await Task.WhenAll(SweepAsync(server), SweepAsync(server));
+        first.Sum(result => result.DeletedWithoutAccess).ShouldBe(1);
+
+        server.Time.SetUtcNow(due - TimeSpan.FromDays(14));
+        var told = await Task.WhenAll(SweepAsync(server), SweepAsync(server));
+        told.Sum(result => result.Warned).ShouldBe(1);
+        notices.Count.ShouldBe(1);
+
+        server.Time.SetUtcNow(due);
+        var deleted = await Task.WhenAll(SweepAsync(server), SweepAsync(server));
+        deleted.Sum(result => result.Deleted).ShouldBe(1);
+        events.Select(deletion => deletion.AccountId).ShouldBe([unused.Id, idle.Id]);
+        notices.Count.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Without_a_notice_channel_no_account_is_deleted_for_inactivity()
+    {
+        await using var server = await StartSweepingAsync(Rules(), notices: null);
+        var account = await server.CreateAccountAsync("idle@example.com");
+        await server.SignInAsync(account.Id);
+
+        server.Time.Advance(TimeSpan.FromDays(800));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0, 0));
+        (await server.FindAccountAsync("idle@example.com")).ShouldNotBeNull();
+    }
+
     [Fact]
     public async Task Inactive_accounts_are_warned_then_deleted_and_signing_in_keeps_them()
     {
-        var notifications = new ConcurrentQueue<UserNotification>();
-        await using var server = await TokenServerHost.StartAsync(
-            new() { ["JeffOps:TokenServer:InactiveAccounts:DeleteAfter"] = "395.00:00:00" },
-            configure: builder =>
-            {
-                builder.Services.AddSingleton<INotifier>(new NotificationRecorder(notifications));
-
-                // Passes run here, one at a time, not on the background timer that advancing the clock would fire.
-                builder.Services.Remove(builder.Services.Single(service => service.ImplementationType == typeof(Infrastructure.Server.InactiveAccountMaintenance)));
-            });
+        var notices = new ConcurrentQueue<AccountDeletionNotice>();
+        await using var server = await StartSweepingAsync(new() { ["JeffOps:TokenServer:InactiveAccounts:DeleteAfter"] = "395.00:00:00" }, notices);
         var idle = await server.CreateAccountAsync("idle@example.com");
         var returning = await server.CreateAccountAsync("returning@example.com");
 
-        // Inactive for 13 months less the 30 days' notice: both users are told.
+        // Inactive for 13 months less the 30 days' notice: both users are told, in the default text.
         server.Time.Advance(TimeSpan.FromDays(366));
         (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(2, 0, 0));
-        notifications.Select(notification => (notification.UserId, notification.Kind)).ShouldBe(
-            [(idle.Id, "account.deletion_scheduled"), (returning.Id, "account.deletion_scheduled")], ignoreOrder: true);
+        notices.Select(notice => notice.AccountId).ShouldBe([idle.Id, returning.Id], ignoreOrder: true);
+        notices.First().Texts.ShouldHaveSingleItem().Key.ShouldBe("en");
 
         // One signs in: that cancels it. A pass meanwhile tells no one again.
         await server.SignInAsync(returning.Id);
@@ -103,43 +295,52 @@ public sealed class AccountDeletionTests
     }
 
     [Fact]
-    public async Task An_inactive_account_that_can_t_be_deleted_is_kept_without_telling_its_user_and_queued_behind_the_others()
+    public async Task An_inactive_account_that_can_t_be_deleted_is_kept_untold_and_its_user_is_told_before_it_goes()
     {
-        var notifications = new ConcurrentQueue<UserNotification>();
+        var notices = new ConcurrentQueue<AccountDeletionNotice>();
         var blocked = new HashSet<Guid>();
-        await using var server = await TokenServerHost.StartAsync(
-            new() { ["JeffOps:TokenServer:InactiveAccounts:DeleteAfter"] = "395.00:00:00" },
-            configure: builder =>
-            {
-                builder.Services.AddSingleton<INotifier>(new NotificationRecorder(notifications));
-                builder.Services.AddScoped<Application.Abstractions.IAccountDataEraser>(_ => new Blocking(blocked));
-                builder.Services.Remove(builder.Services.Single(service => service.ImplementationType == typeof(Infrastructure.Server.InactiveAccountMaintenance)));
-            });
+        await using var server = await StartSweepingAsync(new() { ["JeffOps:TokenServer:InactiveAccounts:DeleteAfter"] = "395.00:00:00" }, notices, builder =>
+            builder.Services.AddScoped<Application.Abstractions.IAccountDataEraser>(_ => new Blocking(blocked)));
         var managed = await server.CreateAccountAsync("managed@example.com");
         blocked.Add(managed.Id);
 
         server.Time.Advance(TimeSpan.FromDays(366));
-        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 0));
-        notifications.ShouldBeEmpty("its deletion won't happen");
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 1));
+        notices.ShouldBeEmpty("its deletion won't happen");
 
+        // Looked at again a notice period later, behind the others.
         server.Time.Advance(TimeSpan.FromDays(31));
         (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 0, 1));
         (await server.FindAccountAsync("managed@example.com"))!.DeletionWarnedAt.ShouldBe(DateTimeOffset.FromUnixTimeMilliseconds(server.Time.GetUtcNow().ToUnixTimeMilliseconds()), "queued again, behind the others");
 
-        // Once it can be deleted, it goes a notice period later.
+        // Once it can be deleted, its user is told first, and it goes a notice period later.
         blocked.Clear();
         server.Time.Advance(TimeSpan.FromDays(31));
+        (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(1, 0, 0));
+        server.Time.Advance(TimeSpan.FromDays(30));
         (await SweepAsync(server)).ShouldBe(new InactiveAccountsResult(0, 1, 0));
+        notices.ShouldHaveSingleItem().AccountId.ShouldBe(managed.Id);
     }
 
     [Theory]
-    [InlineData("30.00:00:00")]
-    [InlineData("10.00:00:00")]
-    public async Task Inactive_accounts_are_deleted_only_after_their_notice(string deleteAfter) =>
+    [InlineData("JeffOps:TokenServer:InactiveAccounts:DeleteAfter", "30.00:00:00")]
+    [InlineData("JeffOps:TokenServer:InactiveAccounts:DeleteAfter", "10.00:00:00")]
+    [InlineData("JeffOps:TokenServer:InactiveAccounts:DeleteAfterMonths", "0")]
+    [InlineData("JeffOps:TokenServer:InactiveAccounts:DeleteWithoutAccessAfter", "01:00:00")]
+    [InlineData("JeffOps:TokenServer:InactiveAccounts:NoticeTexts:en", "Your account goes soon.")]
+    public async Task Unused_accounts_are_deleted_only_on_sound_settings(string setting, string value) =>
         (await Should.ThrowAsync<Microsoft.Extensions.Options.OptionsValidationException>(() => TokenServerHost.StartAsync(new()
         {
-            ["JeffOps:TokenServer:InactiveAccounts:DeleteAfter"] = deleteAfter,
+            [setting] = value,
         }))).Message.ShouldContain("InactiveAccounts");
+
+    [Fact]
+    public async Task Months_and_a_time_span_are_not_set_together() =>
+        (await Should.ThrowAsync<Microsoft.Extensions.Options.OptionsValidationException>(() => TokenServerHost.StartAsync(new()
+        {
+            ["JeffOps:TokenServer:InactiveAccounts:DeleteAfter"] = "395.00:00:00",
+            ["JeffOps:TokenServer:InactiveAccounts:DeleteAfterMonths"] = "13",
+        }))).Message.ShouldContain("DeleteAfterMonths");
 
     private static async Task<InactiveAccountsResult> SweepAsync(TokenServerHost server)
     {
@@ -184,12 +385,17 @@ public sealed class AccountDeletionTests
         public Task EraseAsync(Guid accountId, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
-    private sealed class NotificationRecorder(ConcurrentQueue<UserNotification> notifications) : INotifier
+    private sealed class NoticeRecorder(ConcurrentQueue<AccountDeletionNotice> notices) : IAccountDeletionNotifier
     {
-        public Task NotifyAsync(UserNotification notification, CancellationToken cancellationToken)
+        public Task SendAsync(AccountDeletionNotice notice, CancellationToken cancellationToken)
         {
-            notifications.Enqueue(notification);
+            notices.Enqueue(notice);
             return Task.CompletedTask;
         }
+    }
+
+    private sealed class Evidence(HashSet<Guid> withAccess) : Application.Abstractions.IAccountAccessEvidence
+    {
+        public Task<bool> HasAccessAsync(Guid accountId, CancellationToken cancellationToken) => Task.FromResult(withAccess.Contains(accountId));
     }
 }

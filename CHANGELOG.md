@@ -7,6 +7,17 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 
 ### Security
 
+- **Accounts nobody uses** (D35, AUTHN-12). `InactiveAccounts:DeleteWithoutAccessAfter` deletes an account that never
+  received access (no sign-in that gave a client a code, no Tenancy membership) that long after it was created, without
+  notice (reason `no_access`). `InactiveAccounts:DeleteAfterMonths` counts inactivity in calendar months instead of
+  `DeleteAfter`. **Breaking:** the inactivity notice is no longer an `INotifier` user notification
+  (`account.deletion_scheduled`) but an `AccountDeletionNotice` for the host's `IAccountDeletionNotifier` (address, date,
+  `InactiveAccounts:NoticeTexts` by language, idempotency key); without one registered, inactive accounts are not deleted
+  at all (Warning 8843). Each account is claimed in the replay store before it is told or deleted, so several instances
+  tell and delete it once; an account that couldn't be deleted is told afresh before it goes. Deleting an account also
+  clears the email address on the invitations it accepted. SQL Server migration `AccountAccessAndNotice` (existing
+  accounts count as having received access).
+
 - `Microsoft.Bcl.Cryptography` pinned to 10.0.16: 10.0.2, pulled in by the token libraries, has a high severity advisory.
 - **Anonymous store growth** (D32). Pushed authorization requests, device and user codes, the OpenIddict client's state
   tokens (a sign-in at an upstream provider) and authorization codes are deleted every minute once expired longer than

@@ -21,12 +21,36 @@ public interface IAccountRepository
 
     /// <summary>
     /// Accounts inactive since <paramref name="inactiveSince"/> (<see cref="Account.LastActiveAt"/>) whose user wasn't told of
-    /// their deletion yet, longest inactive first, at most <paramref name="max"/>.
+    /// their deletion yet, and that aren't queued (<see cref="Account.DeletionWarnedAt"/>) after <paramref name="queuedBefore"/>,
+    /// longest inactive first, at most <paramref name="max"/>.
     /// </summary>
-    Task<IReadOnlyList<Account>> ListToWarnOfDeletionAsync(DateTimeOffset inactiveSince, int max, CancellationToken cancellationToken);
+    Task<IReadOnlyList<Account>> ListToWarnOfDeletionAsync(DateTimeOffset inactiveSince, DateTimeOffset queuedBefore, int max, CancellationToken cancellationToken);
 
-    /// <summary>Accounts still inactive since <paramref name="inactiveSince"/> whose user was told before <paramref name="warnedBefore"/>.</summary>
+    /// <summary>
+    /// Accounts still inactive since <paramref name="inactiveSince"/> whose user was told (<see cref="Account.DeletionNoticeSentAt"/>)
+    /// before <paramref name="warnedBefore"/>, in this period of inactivity (told after their last activity), longest queued first.
+    /// </summary>
     Task<IReadOnlyList<Account>> ListDueForDeletionAsync(DateTimeOffset inactiveSince, DateTimeOffset warnedBefore, int max, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Accounts that never received access (<see cref="Account.AccessSeenAt"/>) and were last active at or before
+    /// <paramref name="createdBefore"/> (an account without access is only active when it is created, so this is when it was
+    /// created, or later), longest first, at most <paramref name="max"/>.
+    /// </summary>
+    Task<IReadOnlyList<Account>> ListWithoutAccessAsync(DateTimeOffset createdBefore, int max, CancellationToken cancellationToken);
+
+    /// <summary>The account's retention state as stored now, read past any copy this unit of work holds; null when it is gone.</summary>
+    Task<AccountRetentionState?> ReadRetentionStateAsync(Guid accountId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Records that the user was told of the deletion (<see cref="Account.WarnOfDeletion"/>), only if they weren't yet and the
+    /// account is still last active at <paramref name="lastActiveAt"/> (a sign-in meanwhile wins). Saved at once; true when it
+    /// was recorded.
+    /// </summary>
+    Task<bool> TryMarkNoticeSentAsync(Guid accountId, DateTimeOffset lastActiveAt, DateTimeOffset now, CancellationToken cancellationToken);
+
+    /// <summary>Records that the account received access, unless that is recorded already. Saved at once.</summary>
+    Task MarkAccessSeenAsync(Guid accountId, DateTimeOffset now, CancellationToken cancellationToken);
 
     void Add(Account account);
 
@@ -50,6 +74,45 @@ public interface IAccountDataEraser
 
     /// <summary>Removes what this module keeps about the account. Safe to repeat.</summary>
     Task EraseAsync(Guid accountId, CancellationToken cancellationToken);
+}
+
+/// <summary>What an account's retention depends on, as stored (<see cref="IAccountRepository.ReadRetentionStateAsync"/>).</summary>
+public sealed record AccountRetentionState(DateTimeOffset LastActiveAt, DateTimeOffset? DeletionNoticeSentAt, DateTimeOffset? AccessSeenAt);
+
+/// <summary>
+/// Evidence a module holds that an account received access without signing in to a client, for example a tenant membership
+/// (Tenancy). Asked before an account that never received access is deleted (<see cref="TokenServerOptions.InactiveAccounts"/>);
+/// an account with evidence is kept, and from then on counts as having received access.
+/// </summary>
+public interface IAccountAccessEvidence
+{
+    /// <summary>Whether this module gave the account access (to a tenant, say).</summary>
+    Task<bool> HasAccessAsync(Guid accountId, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// The notice that an inactive account will be deleted (<see cref="TokenServerOptions.InactiveAccounts"/>), sent to the account's
+/// email address <see cref="InactiveAccountOptions.WarnBefore"/> ahead.
+/// </summary>
+/// <param name="AccountId">Whose account.</param>
+/// <param name="Email">Where to send it.</param>
+/// <param name="DeletesOn">The deletion date (UTC); the account goes on that day or soon after, unless they sign in before.</param>
+/// <param name="Texts">The text by language (<see cref="InactiveAccountOptions.NoticeTexts"/>), the date filled in.</param>
+/// <param name="IdempotencyKey">
+/// The same for every attempt at this account's notice in this period of inactivity, and only for it: a channel that dedupes
+/// on it sends at most one notice per period even when a pass that crashed after sending sends again.
+/// </param>
+public sealed record AccountDeletionNotice(Guid AccountId, string Email, DateOnly DeletesOn, IReadOnlyList<KeyValuePair<string, string>> Texts, string IdempotencyKey);
+
+/// <summary>
+/// Delivers <see cref="AccountDeletionNotice"/>s, for example by email. None is registered by default, and without one the rule
+/// that deletes inactive accounts doesn't run: an account is never deleted for inactivity without its user being told. A
+/// failure (an exception) leaves the account untold; it is tried again an hour later.
+/// </summary>
+public interface IAccountDeletionNotifier
+{
+    /// <summary>Sends <paramref name="notice"/>; returns once the channel has accepted it.</summary>
+    Task SendAsync(AccountDeletionNotice notice, CancellationToken cancellationToken);
 }
 
 /// <summary>Personal access token storage.</summary>

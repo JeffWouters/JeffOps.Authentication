@@ -1,6 +1,6 @@
 using System.Globalization;
 using JeffOps.Authentication.Abstractions.Auditing;
-using JeffOps.Authentication.Abstractions.Notifications;
+using JeffOps.Authentication.Abstractions.Replay;
 using JeffOps.Authentication.Application.Abstractions;
 using JeffOps.Authentication.Domain.Accounts;
 using JeffOps.Authentication.SharedKernel.Handlers;
@@ -21,6 +21,9 @@ public static class AccountDeletionReasons
     public const string Requested = "requested";
     public const string Operator = "operator";
     public const string Inactive = "inactive";
+
+    /// <summary>Never received access, and deleted soon after it was created (<see cref="InactiveAccountOptions.DeleteWithoutAccessAfter"/>).</summary>
+    public const string NoAccess = "no_access";
 }
 
 /// <summary>An account's contact details, for services that notify users.</summary>
@@ -202,44 +205,86 @@ public sealed class DeleteAccountHandler(
 
 // ---- DeleteInactiveAccounts --------------------------------------------------------------------------------------------
 
-/// <summary>One pass over inactive accounts (<see cref="TokenServerOptions.InactiveAccounts"/>): delete those due, warn the next.</summary>
+/// <summary>
+/// One pass over unused accounts (<see cref="TokenServerOptions.InactiveAccounts"/>): delete those that never received access
+/// once due, delete inactive accounts whose notice is over, tell the next.
+/// </summary>
 public sealed record DeleteInactiveAccountsCommand;
 
 /// <param name="Warned">Users told their account will be deleted.</param>
-/// <param name="Deleted">Accounts deleted.</param>
+/// <param name="Deleted">Inactive accounts deleted, after their notice.</param>
 /// <param name="Kept">
-/// Accounts due that can't be deleted (<see cref="IAccountDataEraser.BlockerAsync"/>): tried again a notice period later, without
-/// telling the user, so they never hold up the others.
+/// Inactive accounts due, or due to be told, that can't be deleted (<see cref="IAccountDataEraser.BlockerAsync"/>): looked at
+/// again a notice period later, without telling the user, so they never hold up the others.
 /// </param>
-public sealed record InactiveAccountsResult(int Warned, int Deleted, int Kept);
+/// <param name="DeletedWithoutAccess">Accounts deleted that never received access.</param>
+public sealed record InactiveAccountsResult(int Warned, int Deleted, int Kept, int DeletedWithoutAccess = 0);
 
+/// <summary>
+/// Safe to run on every instance at once, and again after a crash: each account is claimed before it is deleted or told
+/// (<see cref="IReplayCache"/>, atomic across instances), checked again as stored once claimed, and marked told only while
+/// still unwarned and unused. At most <see cref="BatchSize"/> of each kind per pass.
+/// </summary>
 public sealed class DeleteInactiveAccountsHandler(
     IAccountRepository accounts,
     IUnitOfWork unitOfWork,
     ICommandHandler<DeleteAccountCommand> delete,
     IEnumerable<IAccountDataEraser> erasers,
-    IEnumerable<INotifier> notifiers,
+    IEnumerable<IAccountAccessEvidence> evidence,
+    IEnumerable<IAccountDeletionNotifier> notifiers,
+    IReplayCache claims,
     IOptions<TokenServerOptions> options,
     TimeProvider time) : ICommandHandler<DeleteInactiveAccountsCommand, InactiveAccountsResult>
 {
-    /// <summary>The most accounts deleted, and the most warned, in one pass.</summary>
+    /// <summary>The most accounts deleted without access, deleted for inactivity, and told, each, in one pass.</summary>
     public const int BatchSize = 100;
+
+    /// <summary>The notice's text when the host sets none (<see cref="InactiveAccountOptions.NoticeTexts"/>).</summary>
+    public const string DefaultNoticeText = "Your account will be deleted on {date} because it hasn't been used for a long time. Sign in once before then to keep it.";
+
+    /// <summary>How long an instance holds an account it deletes: the others leave it alone meanwhile.</summary>
+    public static readonly TimeSpan DeletionClaim = TimeSpan.FromMinutes(10);
+
+    /// <summary>
+    /// How long an instance holds an account's notice. A notice whose sending failed, or whose pass stopped before it was
+    /// recorded, is tried again after this.
+    /// </summary>
+    public static readonly TimeSpan NoticeClaim = TimeSpan.FromHours(1);
 
     public async Task<Result<InactiveAccountsResult>> HandleAsync(DeleteInactiveAccountsCommand command, CancellationToken cancellationToken)
     {
         var settings = options.Value.InactiveAccounts;
-        if (settings.DeleteAfter is not { } deleteAfter)
+        var now = time.GetUtcNow();
+        var withoutAccess = settings.DeleteWithoutAccessAfter is { } after
+            ? await DeleteWithoutAccessAsync(now - after, now, cancellationToken).ConfigureAwait(false)
+            : 0;
+
+        // No notice, no deletion for inactivity: without a channel to tell users, the rule doesn't run at all.
+        var channels = notifiers.ToList();
+        if (!settings.DeletesInactive || channels.Count == 0)
         {
-            return new InactiveAccountsResult(0, 0, 0);
+            return new InactiveAccountsResult(0, 0, 0, withoutAccess);
         }
 
-        // Warned once inactive for DeleteAfter - WarnBefore; deleted WarnBefore after that, when still inactive.
-        var now = time.GetUtcNow();
-        var inactiveSince = now - (deleteAfter - settings.WarnBefore);
+        // Told once inactive until a notice period before they are due; deleted once due and told a notice period ago.
+        var inactiveSince = settings.InactiveCutoff(now);
+        var noticeOver = now - settings.WarnBefore;
         var deleted = 0;
         var kept = 0;
-        foreach (var account in await accounts.ListDueForDeletionAsync(inactiveSince, now - settings.WarnBefore, BatchSize, cancellationToken).ConfigureAwait(false))
+        foreach (var account in await accounts.ListDueForDeletionAsync(inactiveSince, noticeOver, BatchSize, cancellationToken).ConfigureAwait(false))
         {
+            if (!await ClaimDeletionAsync(account.Id, now, cancellationToken).ConfigureAwait(false))
+            {
+                continue;
+            }
+
+            // Claimed: still due as stored now? A sign-in meanwhile keeps the account.
+            if (await accounts.ReadRetentionStateAsync(account.Id, cancellationToken).ConfigureAwait(false) is not { DeletionNoticeSentAt: { } told } state
+                || state.LastActiveAt > inactiveSince || told > noticeOver || told < state.LastActiveAt)
+            {
+                continue;
+            }
+
             var result = await delete.HandleAsync(new DeleteAccountCommand(null, account.Id, AccountDeletionReasons.Inactive), cancellationToken).ConfigureAwait(false);
             if (result.IsSuccess)
             {
@@ -247,41 +292,148 @@ public sealed class DeleteInactiveAccountsHandler(
             }
             else if (result.Error.Type == ErrorType.Conflict)
             {
-                // Can't be deleted now: back of the queue, so a crowd of these never holds up the others.
-                account.WarnOfDeletion(now);
+                // Can't be deleted now: back of the queue, the notice void, so a crowd of these never holds up the others and
+                // the user is told afresh before it goes.
+                account.DeferDeletion(now);
                 kept++;
             }
         }
 
         // Those that can't be deleted are queued all the same, but their users aren't told of a deletion that won't happen.
-        var toWarn = await accounts.ListToWarnOfDeletionAsync(inactiveSince, BatchSize, cancellationToken).ConfigureAwait(false);
         var toTell = new List<Account>();
-        foreach (var account in toWarn)
+        foreach (var account in await accounts.ListToWarnOfDeletionAsync(settings.InactiveCutoff(now + settings.WarnBefore), noticeOver, BatchSize, cancellationToken).ConfigureAwait(false))
         {
-            account.WarnOfDeletion(now);
-            if (!await IsBlockedAsync(account.Id, cancellationToken).ConfigureAwait(false))
+            if (await IsBlockedAsync(account.Id, cancellationToken).ConfigureAwait(false))
+            {
+                account.DeferDeletion(now);
+                kept++;
+            }
+            else
             {
                 toTell.Add(account);
             }
         }
 
         await unitOfWork.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        var deletesOn = (now + settings.WarnBefore).ToString("d MMMM yyyy", CultureInfo.InvariantCulture);
+
+        var warned = 0;
         foreach (var account in toTell)
         {
-            foreach (var notifier in notifiers)
+            if (await TellAsync(account, channels, settings, now, cancellationToken).ConfigureAwait(false))
             {
-                await notifier.NotifyAsync(
-                    new UserNotification(account.Id, "account.deletion_scheduled", "Your account will be deleted",
-                        $"Your account hasn't been used for a long time, so it will be deleted on {deletesOn}. Sign in before then to keep it.")
-                    {
-                        Priority = NotificationPriority.High,
-                    },
-                    cancellationToken).ConfigureAwait(false);
+                warned++;
             }
         }
 
-        return new InactiveAccountsResult(toTell.Count, deleted, kept);
+        return new InactiveAccountsResult(warned, deleted, kept, withoutAccess);
+    }
+
+    /// <summary>The notice of one account: claimed, sent, then recorded. Once per account and period of inactivity.</summary>
+    private async Task<bool> TellAsync(Account account, List<IAccountDeletionNotifier> channels, InactiveAccountOptions settings, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        // The period of inactivity is its last activity: a sign-in starts a new one, with a notice of its own.
+        var key = ReplayKeys.For("account-deletion-notice", $"{account.Id:N}:{account.LastActiveAt.ToUnixTimeMilliseconds()}");
+        if (!await claims.TryAddAsync(key, now + NoticeClaim, cancellationToken).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        // Claimed: still untold and unused as stored now?
+        if (await accounts.ReadRetentionStateAsync(account.Id, cancellationToken).ConfigureAwait(false) is not { DeletionNoticeSentAt: null } state
+            || state.LastActiveAt != account.LastActiveAt)
+        {
+            return false;
+        }
+
+        var dueAt = settings.DueAt(account.LastActiveAt);
+        var deletesOn = DateOnly.FromDateTime((dueAt > now + settings.WarnBefore ? dueAt : now + settings.WarnBefore).UtcDateTime);
+        var notice = new AccountDeletionNotice(account.Id, account.Email, deletesOn, Texts(settings, deletesOn), key);
+        foreach (var channel in channels)
+        {
+            await channel.SendAsync(notice, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await accounts.TryMarkNoticeSentAsync(account.Id, account.LastActiveAt, now, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Accounts that never received access, once due: deleted without notice, unless a module gave them access.</summary>
+    private async Task<int> DeleteWithoutAccessAsync(DateTimeOffset createdBefore, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var deleted = 0;
+        foreach (var account in await accounts.ListWithoutAccessAsync(createdBefore, BatchSize, cancellationToken).ConfigureAwait(false))
+        {
+            if (account.CreatedAt > createdBefore)
+            {
+                continue;
+            }
+
+            // A tenant membership, say: access all the same, and from now on it counts as such.
+            if (await HasAccessAsync(account.Id, cancellationToken).ConfigureAwait(false))
+            {
+                await accounts.MarkAccessSeenAsync(account.Id, now, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            if (!await ClaimDeletionAsync(account.Id, now, cancellationToken).ConfigureAwait(false))
+            {
+                continue;
+            }
+
+            // Claimed: still without access as stored now? A sign-in to a client meanwhile keeps it.
+            if (await accounts.ReadRetentionStateAsync(account.Id, cancellationToken).ConfigureAwait(false) is not { AccessSeenAt: null } state
+                || state.LastActiveAt > createdBefore)
+            {
+                continue;
+            }
+
+            var result = await delete.HandleAsync(new DeleteAccountCommand(null, account.Id, AccountDeletionReasons.NoAccess), cancellationToken).ConfigureAwait(false);
+            if (result.IsSuccess)
+            {
+                deleted++;
+            }
+            else if (result.Error.Type == ErrorType.Conflict)
+            {
+                // It runs a tenant, or an organization manages it: that is access too.
+                await accounts.MarkAccessSeenAsync(account.Id, now, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        return deleted;
+    }
+
+    private async Task<bool> ClaimDeletionAsync(Guid accountId, DateTimeOffset now, CancellationToken cancellationToken) =>
+        await claims.TryAddAsync(ReplayKeys.For("account-deletion", accountId.ToString("N")), now + DeletionClaim, cancellationToken).ConfigureAwait(false);
+
+    private static List<KeyValuePair<string, string>> Texts(InactiveAccountOptions settings, DateOnly deletesOn)
+    {
+        var texts = settings.NoticeTexts.Count > 0 ? settings.NoticeTexts.ToList() : [KeyValuePair.Create("en", DefaultNoticeText)];
+        return [.. texts.Select(text => KeyValuePair.Create(text.Key, text.Value.Replace("{date}", FormatDate(deletesOn, text.Key), StringComparison.Ordinal)))];
+    }
+
+    /// <summary>The date as people write it in <paramref name="language"/> (25 December 2026, 25 december 2026); ISO when unknown.</summary>
+    internal static string FormatDate(DateOnly date, string language)
+    {
+        try
+        {
+            return date.ToString("d MMMM yyyy", CultureInfo.GetCultureInfo(language));
+        }
+        catch (CultureNotFoundException)
+        {
+            return date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        }
+    }
+
+    private async Task<bool> HasAccessAsync(Guid accountId, CancellationToken cancellationToken)
+    {
+        foreach (var source in evidence)
+        {
+            if (await source.HasAccessAsync(accountId, cancellationToken).ConfigureAwait(false))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private async Task<bool> IsBlockedAsync(Guid accountId, CancellationToken cancellationToken)

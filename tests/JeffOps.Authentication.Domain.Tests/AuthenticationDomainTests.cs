@@ -88,6 +88,23 @@ public sealed class AccountTests
         account.WarnOfDeletion(Now.AddDays(1).AddMinutes(1));
         account.RecordActivity(Now.AddDays(1).AddMinutes(2)).ShouldBeTrue("a pending warning is cancelled at once");
         account.DeletionWarnedAt.ShouldBeNull();
+        account.DeletionNoticeSentAt.ShouldBeNull();
+    }
+
+    [Fact]
+    public void Access_is_recorded_once_and_a_deferred_deletion_voids_the_notice()
+    {
+        var account = Account.Register("ada@example.com", "Ada", true, Now);
+        account.AccessSeenAt.ShouldBeNull();
+        account.RecordAccess(Now.AddMinutes(1)).ShouldBeTrue();
+        account.RecordAccess(Now.AddMinutes(2)).ShouldBeFalse("only the first access is recorded");
+        account.AccessSeenAt.ShouldBe(Now.AddMinutes(1));
+
+        account.WarnOfDeletion(Now.AddDays(2));
+        account.DeletionNoticeSentAt.ShouldBe(Now.AddDays(2));
+        account.DeferDeletion(Now.AddDays(3));
+        account.DeletionWarnedAt.ShouldBe(Now.AddDays(3));
+        account.DeletionNoticeSentAt.ShouldBeNull("the user is told afresh before it goes");
     }
 
     [Fact]

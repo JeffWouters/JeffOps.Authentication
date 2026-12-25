@@ -86,6 +86,8 @@ public sealed class MigrationTests
             var account = await db.Accounts.SingleAsync(TestContext.Current.CancellationToken);
             account.LastActiveAt.ShouldBeGreaterThan(before);
             account.DeletionWarnedAt.ShouldBeNull();
+            account.DeletionNoticeSentAt.ShouldBeNull();
+            account.AccessSeenAt.ShouldNotBeNull("existing accounts count as having received access: none is deleted for having had none");
         }
         finally
         {

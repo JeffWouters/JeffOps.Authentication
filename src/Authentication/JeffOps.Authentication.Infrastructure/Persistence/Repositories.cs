@@ -51,19 +51,46 @@ internal sealed class AccountRepository(AuthenticationDbContext db) : IAccountRe
                 .ToDictionaryAsync(account => account.Id, account => account.Email, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<Account>> ListToWarnOfDeletionAsync(DateTimeOffset inactiveSince, int max, CancellationToken cancellationToken) =>
+    public async Task<IReadOnlyList<Account>> ListToWarnOfDeletionAsync(DateTimeOffset inactiveSince, DateTimeOffset queuedBefore, int max, CancellationToken cancellationToken) =>
         await db.Accounts
-            .Where(account => account.DeletionWarnedAt == null && account.LastActiveAt <= inactiveSince)
+            .Where(account => account.DeletionNoticeSentAt == null && account.LastActiveAt <= inactiveSince
+                && (account.DeletionWarnedAt == null || account.DeletionWarnedAt <= queuedBefore))
             .OrderBy(account => account.LastActiveAt)
             .Take(max)
             .ToListAsync(cancellationToken).ConfigureAwait(false);
 
     public async Task<IReadOnlyList<Account>> ListDueForDeletionAsync(DateTimeOffset inactiveSince, DateTimeOffset warnedBefore, int max, CancellationToken cancellationToken) =>
         await db.Accounts
-            .Where(account => account.DeletionWarnedAt != null && account.DeletionWarnedAt <= warnedBefore && account.LastActiveAt <= inactiveSince)
+            .Where(account => account.DeletionNoticeSentAt != null && account.DeletionNoticeSentAt <= warnedBefore && account.LastActiveAt <= inactiveSince
+                && account.DeletionNoticeSentAt >= account.LastActiveAt)
             .OrderBy(account => account.DeletionWarnedAt)
             .Take(max)
             .ToListAsync(cancellationToken).ConfigureAwait(false);
+
+    public async Task<IReadOnlyList<Account>> ListWithoutAccessAsync(DateTimeOffset createdBefore, int max, CancellationToken cancellationToken) =>
+        await db.Accounts
+            .Where(account => account.AccessSeenAt == null && account.LastActiveAt <= createdBefore)
+            .OrderBy(account => account.LastActiveAt)
+            .Take(max)
+            .ToListAsync(cancellationToken).ConfigureAwait(false);
+
+    public async Task<AccountRetentionState?> ReadRetentionStateAsync(Guid accountId, CancellationToken cancellationToken) =>
+        await db.Accounts.AsNoTracking()
+            .Where(account => account.Id == accountId)
+            .Select(account => new AccountRetentionState(account.LastActiveAt, account.DeletionNoticeSentAt, account.AccessSeenAt))
+            .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+
+    public async Task<bool> TryMarkNoticeSentAsync(Guid accountId, DateTimeOffset lastActiveAt, DateTimeOffset now, CancellationToken cancellationToken) =>
+        await db.Accounts
+            .Where(account => account.Id == accountId && account.DeletionNoticeSentAt == null && account.LastActiveAt == lastActiveAt)
+            .ExecuteUpdateAsync(set => set
+                .SetProperty(account => account.DeletionNoticeSentAt, now)
+                .SetProperty(account => account.DeletionWarnedAt, now), cancellationToken).ConfigureAwait(false) == 1;
+
+    public Task MarkAccessSeenAsync(Guid accountId, DateTimeOffset now, CancellationToken cancellationToken) =>
+        db.Accounts
+            .Where(account => account.Id == accountId && account.AccessSeenAt == null)
+            .ExecuteUpdateAsync(set => set.SetProperty(account => account.AccessSeenAt, now), cancellationToken);
 
     public void Add(Account account) => db.Accounts.Add(account);
 

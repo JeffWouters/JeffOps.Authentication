@@ -71,8 +71,24 @@ public sealed class Account : AggregateRoot<Guid>
     /// </summary>
     public DateTimeOffset LastActiveAt { get; private set; }
 
-    /// <summary>When the user was told the account will be deleted for inactivity; any activity clears it.</summary>
+    /// <summary>
+    /// When the account was queued for deletion for inactivity: its user told (<see cref="DeletionNoticeSentAt"/>), or not told
+    /// because it couldn't be deleted then (<see cref="DeferDeletion"/>). Any activity clears it.
+    /// </summary>
     public DateTimeOffset? DeletionWarnedAt { get; private set; }
+
+    /// <summary>
+    /// When the user was told the account will be deleted for inactivity. An account is deleted for inactivity only a notice
+    /// period after this, in the same period of inactivity. Any activity clears it.
+    /// </summary>
+    public DateTimeOffset? DeletionNoticeSentAt { get; private set; }
+
+    /// <summary>
+    /// When the token server first saw the account receive access: a sign-in that gave a client a code or tokens
+    /// (<see cref="RecordAccess"/>), or, found by the inactive-account sweep, a tenant membership or an organization that
+    /// manages it. Null while it never has: such an account is deleted soon after it was created, when the host turns that on.
+    /// </summary>
+    public DateTimeOffset? AccessSeenAt { get; private set; }
 
     public IReadOnlyCollection<ExternalLogin> ExternalLogins => _externalLogins.AsReadOnly();
 
@@ -205,18 +221,49 @@ public sealed class Account : AggregateRoot<Guid>
     /// </summary>
     public bool RecordActivity(DateTimeOffset now)
     {
-        if (DeletionWarnedAt is null && now - LastActiveAt < ActivityPrecision)
+        if (DeletionWarnedAt is null && DeletionNoticeSentAt is null && now - LastActiveAt < ActivityPrecision)
         {
             return false;
         }
 
         LastActiveAt = now;
         DeletionWarnedAt = null;
+        DeletionNoticeSentAt = null;
+        return true;
+    }
+
+    /// <summary>
+    /// Records that a sign-in gave a client a code or tokens: the account received access. Returns true when that changed
+    /// something to save (only the first time).
+    /// </summary>
+    public bool RecordAccess(DateTimeOffset now)
+    {
+        if (AccessSeenAt is not null)
+        {
+            return false;
+        }
+
+        AccessSeenAt = now;
         return true;
     }
 
     /// <summary>Records that the user was told the account will be deleted for inactivity.</summary>
-    public void WarnOfDeletion(DateTimeOffset now) => DeletionWarnedAt = now;
+    public void WarnOfDeletion(DateTimeOffset now)
+    {
+        DeletionWarnedAt = now;
+        DeletionNoticeSentAt = now;
+    }
+
+    /// <summary>
+    /// Puts off the deletion of an inactive account that can't be deleted now (the only administrator of a tenant, say): back
+    /// of the queue, looked at again a notice period later, without telling the user, and any notice they had is void. Once
+    /// it can be deleted, they are told afresh first.
+    /// </summary>
+    public void DeferDeletion(DateTimeOffset now)
+    {
+        DeletionWarnedAt = now;
+        DeletionNoticeSentAt = null;
+    }
 
     /// <summary>
     /// Deletes the account; the repository removes it. <paramref name="reason"/> is a stable code such as <c>requested</c>, and

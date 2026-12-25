@@ -60,9 +60,10 @@ internal sealed class TokenServerAccountData(
 }
 
 /// <summary>
-/// Deletes inactive accounts when the host turns it on (<see cref="TokenServerOptions.InactiveAccounts"/>): every
+/// Deletes unused accounts when the host turns it on (<see cref="TokenServerOptions.InactiveAccounts"/>): every
 /// <see cref="InactiveAccountOptions.CheckInterval"/>, after a random first delay, one pass of
-/// <see cref="DeleteInactiveAccountsCommand"/>. Every instance runs it; a deletion another instance already made is skipped.
+/// <see cref="DeleteInactiveAccountsCommand"/>. Every instance runs it; each account is claimed first, so one instance deletes
+/// or tells it, once. Logs counts only.
 /// </summary>
 internal sealed partial class InactiveAccountMaintenance(
     IServiceScopeFactory scopes,
@@ -75,9 +76,18 @@ internal sealed partial class InactiveAccountMaintenance(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var settings = options.Value.InactiveAccounts;
-        if (settings.DeleteAfter is null)
+        if (!settings.Enabled)
         {
             return;
+        }
+
+        if (settings.DeletesInactive)
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            if (!scope.ServiceProvider.GetServices<IAccountDeletionNotifier>().Any())
+            {
+                LogNoNoticeChannel(logger);
+            }
         }
 
         await Task.Delay(TimeSpan.FromMilliseconds(RandomNumberGenerator.GetInt32((int)FirstDelay.TotalMilliseconds + 1)), time, stoppingToken).ConfigureAwait(false);
@@ -96,9 +106,9 @@ internal sealed partial class InactiveAccountMaintenance(
             await using var scope = scopes.CreateAsyncScope();
             var result = await scope.ServiceProvider.GetRequiredService<ICommandHandler<DeleteInactiveAccountsCommand, InactiveAccountsResult>>()
                 .HandleAsync(new DeleteInactiveAccountsCommand(), cancellationToken).ConfigureAwait(false);
-            if (result.IsSuccess && result.Value.Warned + result.Value.Deleted + result.Value.Kept > 0)
+            if (result.IsSuccess && result.Value.Warned + result.Value.Deleted + result.Value.Kept + result.Value.DeletedWithoutAccess > 0)
             {
-                LogPass(logger, result.Value.Warned, result.Value.Deleted, result.Value.Kept);
+                LogPass(logger, result.Value.Warned, result.Value.Deleted, result.Value.Kept, result.Value.DeletedWithoutAccess);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -113,8 +123,11 @@ internal sealed partial class InactiveAccountMaintenance(
         }
     }
 
-    [LoggerMessage(EventId = 8841, Level = LogLevel.Information, Message = "Inactive accounts: warned {Warned}, deleted {Deleted}, kept {Kept} that can't be deleted now.")]
-    private static partial void LogPass(ILogger logger, int warned, int deleted, int kept);
+    [LoggerMessage(EventId = 8841, Level = LogLevel.Information, Message = "Inactive accounts: warned {Warned}, deleted {Deleted}, kept {Kept} that can't be deleted now; deleted {DeletedWithoutAccess} that never received access.")]
+    private static partial void LogPass(ILogger logger, int warned, int deleted, int kept, int deletedWithoutAccess);
+
+    [LoggerMessage(EventId = 8843, Level = LogLevel.Warning, Message = "Inactive accounts: deleting them is configured, but no IAccountDeletionNotifier is registered to tell their users; that rule does not run.")]
+    private static partial void LogNoNoticeChannel(ILogger logger);
 
     [LoggerMessage(EventId = 8842, Level = LogLevel.Error, Message = "Looking for inactive accounts failed; retrying at the next interval.")]
     private static partial void LogFailed(ILogger logger, Exception exception);

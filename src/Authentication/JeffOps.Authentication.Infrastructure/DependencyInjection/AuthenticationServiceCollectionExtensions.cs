@@ -431,11 +431,32 @@ public static class AuthenticationServiceCollectionExtensions
                     .Where(type => Application.Federation.UpstreamIdentity.IsReserved(type, names))
                     .Select(type => $"Client '{client.ClientId}' can't receive '{type}' from a provider (UpstreamClaims): it is this server's own claim.")));
 
-            if (options.InactiveAccounts.DeleteAfter is { } deleteAfter
-                && (options.InactiveAccounts.WarnBefore <= TimeSpan.Zero || deleteAfter <= options.InactiveAccounts.WarnBefore || options.InactiveAccounts.CheckInterval <= TimeSpan.Zero))
+            var inactive = options.InactiveAccounts;
+            if (inactive.DeleteAfter is { } deleteAfter
+                && (inactive.WarnBefore <= TimeSpan.Zero || deleteAfter <= inactive.WarnBefore))
             {
-                failures.Add("InactiveAccounts: DeleteAfter must be longer than a positive WarnBefore, with a positive CheckInterval.");
+                failures.Add("InactiveAccounts: DeleteAfter must be longer than a positive WarnBefore.");
             }
+
+            if (inactive.DeleteAfterMonths is { } months
+                && (inactive.DeleteAfter is not null || months < 1 || inactive.WarnBefore <= TimeSpan.Zero || TimeSpan.FromDays(28 * months) <= inactive.WarnBefore))
+            {
+                failures.Add("InactiveAccounts: DeleteAfterMonths must be at least 1, longer than a positive WarnBefore, and not set with DeleteAfter.");
+            }
+
+            if (inactive.DeleteWithoutAccessAfter is { } withoutAccess && withoutAccess < TimeSpan.FromDays(1))
+            {
+                failures.Add("InactiveAccounts: DeleteWithoutAccessAfter must be at least a day.");
+            }
+
+            if (inactive.Enabled && inactive.CheckInterval <= TimeSpan.Zero)
+            {
+                failures.Add("InactiveAccounts: CheckInterval must be positive.");
+            }
+
+            failures.AddRange(inactive.NoticeTexts
+                .Where(text => !text.Value.Contains("{date}", StringComparison.Ordinal))
+                .Select(text => $"InactiveAccounts: NoticeTexts:{text.Key} needs a {{date}} placeholder."));
 
             failures.AddRange(options.Clients
                 .Where(client => client.SessionLifetime <= TimeSpan.Zero)
