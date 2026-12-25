@@ -82,6 +82,31 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Failed_passwords_and_lockouts_are_security_events_without_the_address()
+    {
+        var logs = new RecordingLogs();
+        var host = await StartAsync(logs: logs);
+        using var browser = new Browser(host);
+        var ada = await RegisterVerifiedAsync(host, "ada@example.com");
+
+        (await LoginAsync(browser, "nobody@example.com", Password)).ShouldContain("error=invalid_credentials");
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            (await LoginAsync(browser, "ada@example.com", "wrong password!")).ShouldContain("error=invalid_credentials");
+        }
+
+        (await LoginAsync(browser, "ada@example.com", Password)).ShouldContain("error=invalid_credentials");
+
+        var lines = logs.Entries.Where(entry => entry.Category == JeffOps.Authentication.Application.SecurityEvents.Category).Select(entry => entry.Message).ToList();
+        lines.ShouldBe([
+            "sec:sign_in_failed account=- client=- provider=local reason=invalid_credentials silent=False",
+            .. Enumerable.Repeat($"sec:sign_in_failed account={ada} client=- provider=local reason=invalid_credentials silent=False", 4),
+            $"sec:lockout account={ada} step=password",
+        ]);
+        lines.ShouldAllBe(line => !line.Contains("example.com", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Registering_a_taken_email_answers_the_same_and_tells_the_owner()
     {
         var host = await StartAsync();
@@ -713,6 +738,27 @@ public sealed partial class LocalAccountsTests : IAsyncDisposable
 
         login.StatusCode.ShouldBe(HttpStatusCode.Forbidden, await login.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         (await login.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken)).GetProperty("code").GetString().ShouldBe("email_not_verified");
+    }
+
+    [Fact]
+    public async Task A_passkey_that_isn_t_registered_is_a_failed_sign_in_security_event()
+    {
+        var logs = new RecordingLogs();
+        var host = await StartAsync(new() { ["JeffOps:LocalAccounts:PasskeyAllowedOrigins:0"] = "https://localhost" }, logs: logs);
+        var account = await host.CreateAccountAsync("ada@example.com");
+        using var stranger = new SoftwareAuthenticator();
+
+        using var browser = new Browser(host);
+        var options = await browser.SendAsync(new HttpRequestMessage(HttpMethod.Post, "account/local/passkey/login/options") { Content = JsonContent.Create(new { }) });
+        var assertion = stranger.Get(await options.Content.ReadAsStringAsync(TestContext.Current.CancellationToken), Encoding.UTF8.GetBytes(account.Id.ToString()));
+        var login = await browser.SendAsync(new HttpRequestMessage(HttpMethod.Post, "account/local/passkey/login")
+        {
+            Content = new StringContent($$"""{"credential":{{assertion}},"returnUrl":"/done"}""", Encoding.UTF8, "application/json"),
+        });
+
+        login.StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+        logs.Entries.Where(entry => entry.Category == JeffOps.Authentication.Application.SecurityEvents.Category).Select(entry => entry.Message)
+            .ShouldBe(["sec:sign_in_failed account=- client=- provider=local reason=invalid_passkey silent=False"]);
     }
 
     private async Task<TokenServerHost> StartAsync(Dictionary<string, string?>? overrides = null, bool enabled = true, bool malformedForms = true, ILoggerProvider? logs = null)

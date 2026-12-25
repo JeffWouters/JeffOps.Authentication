@@ -315,6 +315,7 @@ internal sealed class RefreshTokenReuse(
     ReuseNotices notices,
     ClaimNames names,
     IOptions<TokenServerOptions> options,
+    ILoggerFactory loggers,
     TimeProvider time)
 {
     public async Task CheckAsync(ClaimsPrincipal principal, CancellationToken cancellationToken)
@@ -339,6 +340,8 @@ internal sealed class RefreshTokenReuse(
         {
             return;
         }
+
+        SecurityEvents.RefreshTokenReuse(SecurityEvents.Logger(loggers), accountId, SecurityEvents.KnownClient(options.Value, principal.GetPresenters().FirstOrDefault()));
 
         // Not the request's token: a client that gives up on the refused request mustn't leave the session half ended.
         await endedSessions.EndAsync(sessionId, accountId, time.GetUtcNow(), CancellationToken.None).ConfigureAwait(false);

@@ -140,6 +140,22 @@ public sealed class FederationTests
         elsewhere.Headers.Location?.OriginalString.ShouldNotBe("/done");
     }
 
+    [Fact]
+    public async Task A_callback_without_a_valid_state_is_logged_apart_from_failed_sign_ins()
+    {
+        var logs = new RecordingLogs();
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream, configure: builder =>
+            builder.Services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(logs));
+        using var browser = new Browser(downstream);
+
+        var forged = await browser.GetAsync(downstream, "signin/callback/upstream?code=forged&state=forged");
+
+        forged.Headers.Location?.OriginalString.ShouldNotBe("/done");
+        logs.Entries.Where(entry => entry.Category == Application.SecurityEvents.Category).Select(entry => entry.Message)
+            .ShouldBe(["sec:sign_in_failed account=- client=- provider=- reason=invalid_callback silent=False"]);
+    }
+
     private static async Task<int> TokenRowsAsync(TokenServerHost host)
     {
         await using var scope = host.Services.CreateAsyncScope();
