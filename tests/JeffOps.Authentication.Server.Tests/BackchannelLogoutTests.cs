@@ -108,6 +108,29 @@ public sealed class BackchannelLogoutTests
             .ShouldBeTrue("the server ended the session it told the clients about");
     }
 
+    [Fact]
+    public async Task A_refresh_token_used_again_after_the_session_ended_tells_nobody_again()
+    {
+        var clients = new Clients();
+        await using var host = await StartAsync(clients, new() { [Bff] = "https://a.test/logout" });
+        var account = await host.CreateAccountAsync();
+        var tokens = await host.SignInAsync(account.Id);
+        var refreshToken = tokens.Body.GetProperty("refresh_token").GetString()!;
+        var sid = new JsonWebToken(tokens.Body.GetProperty("id_token").GetString()!).GetClaim("sid").Value;
+        (await host.RefreshAsync(refreshToken)).Status.ShouldBe(HttpStatusCode.OK);
+
+        // The session ended already (its clients were told then); a reuse afterwards sends nothing more.
+        await using (var scope = host.Services.CreateAsyncScope())
+        {
+            await scope.ServiceProvider.GetRequiredService<JeffOps.Authentication.Application.Abstractions.IEndedSessions>()
+                .EndAsync(sid, account.Id, host.Time.GetUtcNow(), TestContext.Current.CancellationToken);
+        }
+
+        host.Time.Advance(TimeSpan.FromMinutes(1));
+        (await host.RefreshAsync(refreshToken)).Error.ShouldBe("invalid_grant");
+        clients.Told.ShouldBeEmpty();
+    }
+
     private static Task<TokenServerHost> StartAsync(Clients clients, Dictionary<string, string?> settings) =>
         TokenServerHost.StartAsync(settings, configure: builder => builder.Services.AddHttpClient("JeffOps.BackchannelLogout").ConfigurePrimaryHttpMessageHandler(() => clients));
 

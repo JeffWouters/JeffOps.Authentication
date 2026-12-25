@@ -339,6 +339,12 @@ internal sealed class RefreshTokenReuse(
             return;
         }
 
+        // Already ended (signed out, or an earlier reuse): the clients were told then.
+        if (await endedSessions.IsEndedAsync(sessionId, cancellationToken).ConfigureAwait(false))
+        {
+            return;
+        }
+
         // Not the request's token: a client that gives up on the refused request mustn't leave the session half ended.
         await endedSessions.EndAsync(sessionId, accountId, time.GetUtcNow(), CancellationToken.None).ConfigureAwait(false);
         await notifier.SessionEndedAsync(accountId, sessionId, CancellationToken.None).ConfigureAwait(false);
