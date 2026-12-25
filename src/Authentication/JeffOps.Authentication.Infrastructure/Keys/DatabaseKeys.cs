@@ -54,7 +54,9 @@ public sealed class SigningKeyOptions
 /// creates the first keys itself, so a fresh database works without setup: in a serializable transaction, so replicas
 /// starting together agree on one key of each kind. A key this instance can't decrypt is skipped, never retired (another
 /// instance, with the right key ring, may be using it); when none can be decrypted, loading fails. While another provider
-/// signs (Key Vault, a certificate), the store keeps only the encryption key and creates no signing key (AUTHN-19).
+/// signs (Key Vault, a certificate), the store keeps only the encryption key and creates no signing key (AUTHN-19); the
+/// signing keys it had stay published for validation until they retire, <see cref="SigningKeyOptions.Overlap"/> after the
+/// first start with the other provider, so the tokens they signed keep working.
 /// </summary>
 public sealed partial class DatabaseKeyStore(
     IServiceScopeFactory scopes,
@@ -77,6 +79,12 @@ public sealed partial class DatabaseKeyStore(
 
     /// <inheritdoc />
     public IReadOnlyList<SigningKey> GetSigningKeys() => Current().Signing;
+
+    /// <summary>
+    /// While another provider signs: the database's former signing keys, published so tokens they signed still validate
+    /// until they retire. Empty while the database signs.
+    /// </summary>
+    public IReadOnlyList<SigningKey> GetRetiringSigningKeys() => Current().Retiring;
 
     /// <summary>
     /// The keys of the tokens the server reads back itself (refresh tokens and codes): the one that encrypts now first, the
@@ -152,17 +160,30 @@ public sealed partial class DatabaseKeyStore(
             var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
             var now = time.GetUtcNow();
             var signs = Signs;
-            var (stored, signing, encryption) = KeyTransaction.Run(db, () =>
+            var (stored, signing, retiring, encryption) = KeyTransaction.Run(db, () =>
             {
-                var stored = db.StoredKeys.Where(key => key.RetiredAt == null).ToList();
+                // Retired keys are few (one a month at most): read them all and keep the live ones, those not retired or
+                // due to retire later.
+                var keys = db.StoredKeys.ToList();
+                if (signs)
+                {
+                    foreach (var key in keys.Where(key => key.Use == KeyUse.Signing))
+                    {
+                        key.Resume(now);
+                    }
+                }
+
+                var stored = keys.Where(key => key.IsLive(now)).ToList();
                 var signing = signs ? LoadOrCreate(db, stored, KeyUse.Signing, now) : [];
+                var retiring = signs ? [] : Readable(stored, KeyUse.Signing, out _);
                 var encryption = LoadOrCreate(db, stored, KeyUse.Encryption, now);
                 db.SaveChanges();
-                return (stored, signing, encryption);
+                return (stored, signing, retiring, encryption);
             });
 
             var snapshot = new Snapshot(
                 [.. signing.OrderByDescending(pair => pair.Stored.CreatedAt).Select(pair => new SigningKey(pair.Stored.KeyId, pair.Key, pair.Stored.ActivatesAt))],
+                [.. retiring.OrderByDescending(pair => pair.Stored.CreatedAt).Select(pair => new SigningKey(pair.Stored.KeyId, pair.Key, pair.Stored.ActivatesAt))],
                 [.. encryption.OrderByDescending(pair => pair.Stored.CreatedAt).Select(pair => new EncryptionKey(pair.Stored.KeyId, pair.Key, pair.Stored.ActivatesAt))],
                 stored.Select(key => key.KeyId).Concat(signing.Concat(encryption).Select(pair => pair.Stored.KeyId)).ToHashSet(StringComparer.Ordinal));
             Volatile.Write(ref _announced, Announcement(snapshot, now));
@@ -173,14 +194,14 @@ public sealed partial class DatabaseKeyStore(
         }
     }
 
-    private sealed record Snapshot(IReadOnlyList<SigningKey> Signing, IReadOnlyList<EncryptionKey> Encryption, HashSet<string> KeyIds);
+    private sealed record Snapshot(IReadOnlyList<SigningKey> Signing, IReadOnlyList<SigningKey> Retiring, IReadOnlyList<EncryptionKey> Encryption, HashSet<string> KeyIds);
 
     private sealed record EncryptionKey(string KeyId, RSA Key, DateTimeOffset ActivatesAt);
 
-    private List<(StoredKey Stored, RSA Key)> LoadOrCreate(AuthenticationDbContext db, List<StoredKey> stored, KeyUse use, DateTimeOffset now)
+    private List<(StoredKey Stored, RSA Key)> Readable(List<StoredKey> stored, KeyUse use, out int unreadable)
     {
         var keys = new List<(StoredKey, RSA)>();
-        var unreadable = 0;
+        unreadable = 0;
         foreach (var record in stored.Where(key => key.Use == use))
         {
             try
@@ -197,6 +218,12 @@ public sealed partial class DatabaseKeyStore(
             }
         }
 
+        return keys;
+    }
+
+    private List<(StoredKey Stored, RSA Key)> LoadOrCreate(AuthenticationDbContext db, List<StoredKey> stored, KeyUse use, DateTimeOffset now)
+    {
+        var keys = Readable(stored, use, out var unreadable);
         if (keys.Count == 0 && unreadable > 0)
         {
             throw new InvalidOperationException(
@@ -355,10 +382,15 @@ internal sealed partial class KeyRotationService(
         while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false));
     }
 
-    /// <summary>Retires the stored signing keys while another provider signs: they are unused, and nothing publishes them.</summary>
+    /// <summary>
+    /// While another provider signs, the stored signing keys no longer sign: they retire <see cref="SigningKeyOptions.Overlap"/>
+    /// after the first start that found them unused (a later start keeps that time), and are published until then so the
+    /// tokens they signed still validate.
+    /// </summary>
     internal async Task RetireUnusedSigningKeysAsync(CancellationToken cancellationToken)
     {
         var now = time.GetUtcNow();
+        var retiresAt = now + options.Value.Overlap;
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
         var retired = await KeyTransaction.RunAsync(db, async () =>
@@ -366,7 +398,7 @@ internal sealed partial class KeyRotationService(
             var unused = await db.StoredKeys.Where(key => key.RetiredAt == null && key.Use == KeyUse.Signing).ToListAsync(cancellationToken).ConfigureAwait(false);
             foreach (var key in unused)
             {
-                key.Retire(now);
+                key.Retire(retiresAt);
             }
 
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
@@ -374,7 +406,7 @@ internal sealed partial class KeyRotationService(
         }, cancellationToken).ConfigureAwait(false);
         if (retired > 0)
         {
-            LogUnusedKeysRetired(logger, retired);
+            LogUnusedKeysRetired(logger, retired, retiresAt);
         }
     }
 
@@ -390,7 +422,8 @@ internal sealed partial class KeyRotationService(
         // In one serializable transaction: of replicas checking together, one rotates and the others see its result.
         var (changed, activeIds) = await KeyTransaction.RunAsync(db, async () =>
         {
-            var all = await db.StoredKeys.Where(key => key.RetiredAt == null).ToListAsync(cancellationToken).ConfigureAwait(false);
+            var keys = await db.StoredKeys.ToListAsync(cancellationToken).ConfigureAwait(false);
+            var all = keys.Where(key => key.RetiredAt == null).ToList();
             var plan = signs
                 ? KeyRotation.Plan([.. all.Where(key => key.Use == KeyUse.Signing)], now, settings.RotationInterval, settings.Overlap)
                 : new KeyRotationPlan(false, []);
@@ -429,7 +462,9 @@ internal sealed partial class KeyRotationService(
 
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             var changed = plan.CreateNew || plan.ToRetire.Count > 0 || encryption.CreateNew || encryption.ToRetire.Count > 0;
-            return (changed, all.Select(key => key.KeyId).ToList());
+
+            // The live keys, as the store loads them: keys due to retire later count until then.
+            return (changed, all.Select(key => key.KeyId).Concat(keys.Where(key => key.RetiredAt != null && key.IsLive(now)).Select(key => key.KeyId)).ToList());
         }, cancellationToken).ConfigureAwait(false);
 
         // Another replica may have rotated: reload whenever storage holds other keys than the ones loaded here.
@@ -458,6 +493,6 @@ internal sealed partial class KeyRotationService(
     [LoggerMessage(EventId = 8204, Level = LogLevel.Error, Message = "Signing-key rotation failed; retrying at the next check.")]
     private static partial void LogRotationFailed(ILogger logger, Exception exception);
 
-    [LoggerMessage(EventId = 8205, Level = LogLevel.Information, Message = "Retired {Count} unused database signing keys: another provider signs.")]
-    private static partial void LogUnusedKeysRetired(ILogger logger, int count);
+    [LoggerMessage(EventId = 8205, Level = LogLevel.Information, Message = "Another provider signs: {Count} database signing keys stay published for validation and retire at {RetiresAt:o}.")]
+    private static partial void LogUnusedKeysRetired(ILogger logger, int count, DateTimeOffset retiresAt);
 }

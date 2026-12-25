@@ -95,7 +95,7 @@ public sealed class KeyStoreTests
     }
 
     [Fact]
-    public async Task While_another_provider_signs_the_database_creates_no_signing_keys_and_retires_its_old_ones()
+    public async Task While_another_provider_signs_the_database_creates_no_signing_keys_and_retires_its_old_ones_after_the_overlap()
     {
         var logs = new MalformedRequestTests.LevelledLogs();
         await using var server = await TokenServerHost.StartAsync(configure: builder =>
@@ -104,21 +104,37 @@ public sealed class KeyStoreTests
             builder.Services.AddSingleton<ITokenKeyProvider, FixedKeys>();
         });
         var store = server.Services.GetRequiredService<DatabaseKeyStore>();
+        var settings = server.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<SigningKeyOptions>>().Value;
+        var credentials = server.Services.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<OpenIddict.Server.OpenIddictServerOptions>>();
         store.GetEncryptionKeys().ShouldNotBeEmpty();
         store.GetSigningKeys().ShouldBeEmpty();
 
-        // A signing key left from before the other provider took over: retired at start.
+        // A signing key left from before the other provider took over: still published, for the tokens it signed.
+        StoredKey left;
         await using (var scope = server.Services.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
-            db.StoredKeys.Add(store.CreateKey(KeyUse.Signing, server.Time.GetUtcNow(), TimeSpan.Zero));
+            left = store.CreateKey(KeyUse.Signing, server.Time.GetUtcNow(), TimeSpan.Zero);
+            db.StoredKeys.Add(left);
             await db.SaveChangesAsync(TestContext.Current.CancellationToken);
         }
 
         var rotation = server.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>().OfType<KeyRotationService>().Single();
         await rotation.RetireUnusedSigningKeysAsync(TestContext.Current.CancellationToken);
-        server.Time.Advance(TimeSpan.FromDays(31));
         await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        store.GetRetiringSigningKeys().Select(key => key.KeyId).ShouldBe([left.KeyId]);
+        credentials.CurrentValue.SigningCredentials.Select(credential => credential.Key.KeyId).ShouldBe(["fixed", left.KeyId], "the other provider signs; the old key only validates");
+
+        // A later start keeps the first start's time.
+        server.Time.Advance(settings.Overlap - TimeSpan.FromHours(1));
+        await rotation.RetireUnusedSigningKeysAsync(TestContext.Current.CancellationToken);
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        store.GetRetiringSigningKeys().ShouldHaveSingleItem();
+
+        server.Time.Advance(TimeSpan.FromHours(2));
+        await rotation.RotateOnceAsync(TestContext.Current.CancellationToken);
+        store.GetRetiringSigningKeys().ShouldBeEmpty();
+        credentials.CurrentValue.SigningCredentials.Select(credential => credential.Key.KeyId).ShouldBe(["fixed"]);
 
         var active = await ActiveKeysAsync(server);
         active.ShouldNotContain(key => key.Use == KeyUse.Signing);
