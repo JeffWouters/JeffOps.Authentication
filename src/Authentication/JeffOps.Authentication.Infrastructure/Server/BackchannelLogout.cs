@@ -25,6 +25,7 @@ namespace JeffOps.Authentication.Infrastructure.Server;
 /// </summary>
 internal sealed class BackchannelLogoutNotifier(
     IOpenIddictTokenManager tokens,
+    IOpenIddictAuthorizationManager authorizations,
     IOpenIddictApplicationManager applications,
     BackchannelLogoutSender sender,
     IOptions<TokenServerOptions> options,
@@ -80,7 +81,12 @@ internal sealed class BackchannelLogoutNotifier(
         await sender.SendAsync(clients, subject, sessionId: null, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>The clients with a back-channel logout URI that hold a token of <paramref name="subject"/> that hasn't expired.</summary>
+    /// <summary>
+    /// The clients with a back-channel logout URI that held a grant of <paramref name="subject"/> within the longest session
+    /// lifetime: an authorization or a token created since then, whatever its state. A client whose tokens have all expired may
+    /// still keep a session of its own, so it is told too (AUTHN-10). Authorizations and tokens are pruned only after that
+    /// lifetime (<see cref="StoreMaintenance"/>), so none is missed.
+    /// </summary>
     private async Task<IReadOnlyList<ClientDefinition>> ClientsHoldingGrantsAsync(string subject, CancellationToken cancellationToken)
     {
         var withHook = options.Value.Clients.Where(client => client.BackchannelLogoutUri is not null).ToList();
@@ -90,15 +96,26 @@ internal sealed class BackchannelLogoutNotifier(
         }
 
         var now = time.GetUtcNow();
+        var since = now - options.Value.LongestSessionLifetime;
         var applicationIds = new HashSet<string>(StringComparer.Ordinal);
+        await foreach (var authorization in authorizations.FindBySubjectAsync(subject, cancellationToken).ConfigureAwait(false))
+        {
+            if (await authorizations.GetCreationDateAsync(authorization, cancellationToken).ConfigureAwait(false) is not { } created || created >= since)
+            {
+                if (await authorizations.GetApplicationIdAsync(authorization, cancellationToken).ConfigureAwait(false) is { Length: > 0 } applicationId)
+                {
+                    applicationIds.Add(applicationId);
+                }
+            }
+        }
+
+        // Tokens without an authorization (a token exchange, for one) count the same way.
         await foreach (var token in tokens.FindBySubjectAsync(subject, cancellationToken).ConfigureAwait(false))
         {
-            if (await tokens.GetExpirationDateAsync(token, cancellationToken).ConfigureAwait(false) is { } expires && expires <= now)
-            {
-                continue;
-            }
-
-            if (await tokens.GetApplicationIdAsync(token, cancellationToken).ConfigureAwait(false) is { Length: > 0 } applicationId)
+            var created = await tokens.GetCreationDateAsync(token, cancellationToken).ConfigureAwait(false);
+            var expires = await tokens.GetExpirationDateAsync(token, cancellationToken).ConfigureAwait(false);
+            if ((created is null || created >= since || expires is null || expires > now)
+                && await tokens.GetApplicationIdAsync(token, cancellationToken).ConfigureAwait(false) is { Length: > 0 } applicationId)
             {
                 applicationIds.Add(applicationId);
             }

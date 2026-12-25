@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Net;
 using JeffOps.Authentication.Application.Features.Sessions.EndSession;
 using JeffOps.Authentication.SharedKernel.Handlers;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.IdentityModel.JsonWebTokens;
 
@@ -27,6 +28,26 @@ public sealed class BackchannelLogoutTests
         clients.Told.ShouldBe(["a.test"], "the service client holds no grant of this account");
         var token = new JsonWebToken(clients.Tokens.Single());
         (token.ValidTo - token.IssuedAt).ShouldBeLessThanOrEqualTo(TimeSpan.FromSeconds(120));
+    }
+
+    [Fact]
+    public async Task A_client_whose_tokens_have_all_expired_is_still_told()
+    {
+        var clients = new Clients();
+        await using var host = await StartAsync(clients, new() { [Bff] = "https://a.test/logout" });
+        var account = await host.CreateAccountAsync();
+        (await host.SignInAsync(account.Id)).Status.ShouldBe(HttpStatusCode.OK);
+        await using (var scope = host.Services.CreateAsyncScope())
+        {
+            var past = host.Time.GetUtcNow().UtcDateTime.AddMinutes(-1);
+            await scope.ServiceProvider.GetRequiredService<JeffOps.Authentication.Infrastructure.Persistence.AuthenticationDbContext>()
+                .Set<OpenIddict.EntityFrameworkCore.Models.OpenIddictEntityFrameworkCoreToken>()
+                .ExecuteUpdateAsync(setters => setters.SetProperty(token => token.ExpirationDate, past), TestContext.Current.CancellationToken);
+        }
+
+        await EndSessionAsync(host, account.Id);
+
+        clients.Told.ShouldBe(["a.test"], "the client may still keep a session of its own");
     }
 
     [Fact]
