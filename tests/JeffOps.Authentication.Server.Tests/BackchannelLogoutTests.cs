@@ -103,6 +103,9 @@ public sealed class BackchannelLogoutTests
         clients.Told.ShouldBe(["a.test"]);
         new JsonWebToken(clients.Tokens.Single()).TryGetPayloadValue<string>("sid", out var sid).ShouldBeTrue();
         sid.ShouldNotBeNullOrEmpty();
+        await using var scope = host.Services.CreateAsyncScope();
+        (await scope.ServiceProvider.GetRequiredService<JeffOps.Authentication.Application.Abstractions.IEndedSessions>().IsEndedAsync(sid, TestContext.Current.CancellationToken))
+            .ShouldBeTrue("the server ended the session it told the clients about");
     }
 
     private static Task<TokenServerHost> StartAsync(Clients clients, Dictionary<string, string?> settings) =>

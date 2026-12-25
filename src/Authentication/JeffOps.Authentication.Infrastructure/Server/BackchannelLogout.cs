@@ -304,11 +304,13 @@ internal sealed partial class BackchannelLogoutSender(
 
 /// <summary>
 /// A refresh token used again after its reuse leeway: OpenIddict revokes its chain (the session at that client) and refuses
-/// the request; here the clients are told the session ended too, so they drop it at once (AUTHN-10). Runs just before
-/// OpenIddict's token-entry check, for refresh tokens only.
+/// the request; here the session is ended on the server too (its other refresh tokens are refused, like after signing
+/// out) and the clients are told, so the notice and the server agree (AUTHN-10). Runs just before OpenIddict's token-entry
+/// check, for refresh tokens only.
 /// </summary>
 internal sealed class RefreshTokenReuse(
     IOpenIddictTokenManager tokens,
+    IEndedSessions endedSessions,
     ISessionLogoutNotifier notifier,
     ClaimNames names,
     IOptions<TokenServerOptions> options,
@@ -337,6 +339,8 @@ internal sealed class RefreshTokenReuse(
             return;
         }
 
-        await notifier.SessionEndedAsync(accountId, sessionId, cancellationToken).ConfigureAwait(false);
+        // Not the request's token: a client that gives up on the refused request mustn't leave the session half ended.
+        await endedSessions.EndAsync(sessionId, accountId, time.GetUtcNow(), CancellationToken.None).ConfigureAwait(false);
+        await notifier.SessionEndedAsync(accountId, sessionId, CancellationToken.None).ConfigureAwait(false);
     }
 }
