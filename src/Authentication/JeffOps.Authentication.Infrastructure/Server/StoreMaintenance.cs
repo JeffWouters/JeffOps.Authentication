@@ -7,12 +7,16 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OpenIddict.Abstractions;
+using OpenIddict.EntityFrameworkCore.Models;
+using static OpenIddict.Abstractions.OpenIddictConstants;
 
 namespace JeffOps.Authentication.Infrastructure.Server;
 
 /// <summary>
 /// Keeps the token store from growing without bound, off the request path. Every minute it deletes expired replay entries,
-/// expired external sessions and ended sessions older than <see cref="TokenServerOptions.LongestSessionLifetime"/>, in batches.
+/// expired external sessions, ended sessions older than <see cref="TokenServerOptions.LongestSessionLifetime"/>, and short-lived
+/// tokens (pushed requests, device and user codes, sign-in state, authorization codes) expired longer than
+/// <see cref="TokenServerOptions.ShortLivedRetention"/> ago, in batches.
 /// Every <see cref="TokenServerOptions.PruneInterval"/> it also removes tokens and authorizations that can no longer be
 /// used (expired, redeemed, revoked, or of an ended authorization) once they are older than
 /// <see cref="TokenServerOptions.PruneAfter"/>. Valid tokens are never removed. Every instance runs it, after a random first
@@ -26,6 +30,20 @@ internal sealed partial class StoreMaintenance(
 {
     private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(1);
     private const int BatchSize = 5_000;
+
+    /// <summary>
+    /// The token types swept on <see cref="TokenServerOptions.ShortLivedRetention"/>: pushed requests, device and user codes,
+    /// the OpenIddict client's state tokens (a sign-in at an upstream provider), and authorization codes (single-use, minutes).
+    /// Refresh and access tokens stay on <see cref="TokenServerOptions.PruneAfter"/>: reuse detection needs spent refresh tokens.
+    /// </summary>
+    private static readonly string[] ShortLivedTypes =
+    [
+        TokenTypeIdentifiers.Private.RequestToken,
+        TokenTypeIdentifiers.Private.DeviceCode,
+        TokenTypeIdentifiers.Private.UserCode,
+        TokenTypeIdentifiers.Private.StateToken,
+        TokenTypeIdentifiers.Private.AuthorizationCode,
+    ];
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -70,9 +88,17 @@ internal sealed partial class StoreMaintenance(
             var provider = await DeleteAsync(
                 db.ProviderSessions.Where(entry => entry.ExpiresAtUnixMs <= nowMs || db.EndedSessions.Any(session => session.SessionId == entry.SessionId)),
                 cancellationToken).ConfigureAwait(false);
-            if (replay + external + ended + provider > 0)
+
+            // What anyone can make the store write (pushed requests, device and user codes, upstream sign-in state) and
+            // authorization codes: gone shortly after they expire, not after PruneAfter (D32). Nothing reads them then.
+            var expiredBefore = (now - options.Value.ShortLivedRetention).UtcDateTime;
+            var shortLived = await DeleteAsync(
+                db.Set<OpenIddictEntityFrameworkCoreToken>().Where(token => token.Type != null && ShortLivedTypes.Contains(token.Type)
+                    && token.ExpirationDate != null && token.ExpirationDate < expiredBefore),
+                cancellationToken).ConfigureAwait(false);
+            if (replay + external + ended + provider + shortLived > 0)
             {
-                LogSwept(logger, replay, external, ended, provider);
+                LogSwept(logger, replay, external, ended, provider, shortLived);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -139,8 +165,8 @@ internal sealed partial class StoreMaintenance(
     [LoggerMessage(EventId = 8802, Level = LogLevel.Error, Message = "Pruning the token store failed; retrying at the next interval.")]
     private static partial void LogFailed(ILogger logger, Exception exception);
 
-    [LoggerMessage(EventId = 8803, Level = LogLevel.Debug, Message = "Deleted {Replay} expired replay entries, {External} expired external sessions, {Ended} old ended sessions and {Provider} provider sessions.")]
-    private static partial void LogSwept(ILogger logger, int replay, int external, int ended, int provider);
+    [LoggerMessage(EventId = 8803, Level = LogLevel.Debug, Message = "Deleted {Replay} expired replay entries, {External} expired external sessions, {Ended} old ended sessions, {Provider} provider sessions and {ShortLived} expired short-lived tokens.")]
+    private static partial void LogSwept(ILogger logger, int replay, int external, int ended, int provider, int shortLived);
 
     [LoggerMessage(EventId = 8804, Level = LogLevel.Error, Message = "Deleting expired replay entries and sessions failed; retrying at the next minute.")]
     private static partial void LogSweepFailed(ILogger logger, Exception exception);

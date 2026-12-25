@@ -51,6 +51,13 @@ internal static class ProtocolEndpoints
             ?? throw new InvalidOperationException("The OpenID Connect request cannot be retrieved.");
         var signInScheme = options.Value.SignInScheme;
 
+        // A sign-in started from here keeps this request (as its return URL) and the login hint until it completes: bounded,
+        // as at signin/{provider} (D32).
+        if (!Abstractions.Http.SignInInputLimits.Allows(null, request.LoginHint))
+        {
+            return Features.Federation.FederationEndpoints.TooLong();
+        }
+
         var signedIn = await context.AuthenticateAsync(signInScheme).ConfigureAwait(false);
         var signedInAt = SignInPrincipal.SignedInAt(signedIn.Principal, names);
         var now = time.GetUtcNow();
@@ -97,6 +104,11 @@ internal static class ProtocolEndpoints
                     if (provider is not null && !context.RequestServices.GetServices<IExternalProviderChallenge>().Any(challenge => challenge.Handles(provider)))
                     {
                         var silent = ReturnUrl(SilentSignIn.Parameter, SilentSignIn.Value);
+                        if (!Abstractions.Http.SignInInputLimits.Allows(silent, null))
+                        {
+                            return Features.Federation.FederationEndpoints.TooLong();
+                        }
+
                         var loginHint = string.IsNullOrEmpty(request.LoginHint) ? string.Empty : $"&login_hint={Uri.EscapeDataString(request.LoginHint)}";
                         return Results.Redirect($"/signin/{Uri.EscapeDataString(provider)}?returnUrl={Uri.EscapeDataString(silent)}{loginHint}");
                     }
@@ -129,6 +141,11 @@ internal static class ProtocolEndpoints
             }
 
             var returnUrl = context.Request.PathBase + context.Request.Path + QueryString.Create(parameters);
+            if (!Abstractions.Http.SignInInputLimits.Allows(returnUrl, null))
+            {
+                return Features.Federation.FederationEndpoints.TooLong();
+            }
+
             if (required is { } mustFollow)
             {
                 FreshSignInCookie.Set(context, returnUrl, mustFollow);

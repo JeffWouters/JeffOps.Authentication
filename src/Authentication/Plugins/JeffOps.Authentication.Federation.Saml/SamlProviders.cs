@@ -27,7 +27,8 @@ internal sealed class SamlProviders(
     SamlMetadata metadata,
     SamlMetadataClient metadataClient,
     IServiceScopeFactory scopes,
-    TimeProvider time) : IExternalIdentityMapper, IExternalProviderChallenge
+    TimeProvider time,
+    IOptions<TokenServerOptions> tokenServer) : IExternalIdentityMapper, IExternalProviderChallenge
 {
     private static readonly TimeSpan TenantSettingsLifetime = TimeSpan.FromMinutes(1);
 
@@ -42,7 +43,10 @@ internal sealed class SamlProviders(
     public IReadOnlyCollection<ExternalProviderInfo> Providers =>
         [.. registrations.Select(registration => new ExternalProviderInfo(registration.Name, options.Get(registration.Name).DisplayName ?? registration.Name))];
 
-    public bool Handles(string provider) => IsConfigured(provider) || IsTenantName(provider);
+    public bool Handles(string provider) => IsConfigured(provider) || (TenantsOn && IsTenantName(provider));
+
+    /// <summary>Whether tenants' own providers are served (<see cref="TokenServerFeatures.TenantSaml"/>).</summary>
+    private bool TenantsOn => tokenServer.Value.Features.TenantSaml;
 
     /// <summary>
     /// Makes <paramref name="provider"/>'s settings available to <see cref="Settings"/>: configured providers always are; a
@@ -56,7 +60,7 @@ internal sealed class SamlProviders(
             return true;
         }
 
-        if (!IsTenantName(provider))
+        if (!TenantsOn || !IsTenantName(provider))
         {
             return false;
         }

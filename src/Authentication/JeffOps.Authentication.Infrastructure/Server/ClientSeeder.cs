@@ -180,9 +180,9 @@ internal sealed class AuthenticationStartup(IServiceProvider services, IOptions<
             permissions.Add(Permissions.Endpoints.DeviceAuthorization);
         }
 
-        if (grants.Contains(GrantTypes.AuthorizationCode))
+        // Pushing requests (PAR) is opt-in: a pushed request is stored until it expires, so only clients that push may (D32).
+        if (client.PushesAuthorization)
         {
-            // Every code-flow client may push its requests (PAR); some must.
             permissions.Add(Permissions.Endpoints.PushedAuthorization);
             if (client.RequirePushedAuthorization)
             {

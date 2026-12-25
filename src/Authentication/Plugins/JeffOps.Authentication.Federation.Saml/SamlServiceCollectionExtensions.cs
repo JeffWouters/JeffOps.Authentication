@@ -40,10 +40,17 @@ public static class SamlServiceCollectionExtensions
     /// an operator allows the tenant): their sign-in, assertion and logout endpoints are served under <c>signin/saml/tenant-{id}</c>
     /// by <c>MapJeffOpsSaml</c>. Not needed when configured providers are added with <see cref="AddSamlProvider"/>, which
     /// enables them too. This server's certificates for them bind from <see cref="SamlTenantProviderOptions.SectionName"/>.
+    /// Adds nothing while <see cref="Application.TokenServerFeatures.TenantSaml"/> is off; configured providers then still work,
+    /// tenants' don't.
     /// </summary>
     public static AuthenticationBuilder AddSamlTenantProviders(this AuthenticationBuilder builder)
     {
         ArgumentNullException.ThrowIfNull(builder);
+        if (!builder.IsFeatureOn(nameof(Application.TokenServerFeatures.TenantSaml)))
+        {
+            return builder;
+        }
+
         AddSharedServices(builder);
         return builder;
     }

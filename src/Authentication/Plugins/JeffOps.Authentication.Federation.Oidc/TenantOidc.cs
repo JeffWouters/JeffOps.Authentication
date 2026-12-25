@@ -71,11 +71,17 @@ public static partial class TenantOidcEndpoints
 
     /// <summary>
     /// Lets tenants sign their people in through OpenID Connect providers they register (with the Enterprise module, once a
-    /// platform operator allows the tenant). Map the endpoints with <see cref="MapJeffOpsTenantOidc"/>.
+    /// platform operator allows the tenant). Map the endpoints with <see cref="MapJeffOpsTenantOidc"/>. Adds nothing while
+    /// <see cref="TokenServerFeatures.TenantOidc"/> is off.
     /// </summary>
     public static AuthenticationBuilder AddOidcTenantProviders(this AuthenticationBuilder builder)
     {
         ArgumentNullException.ThrowIfNull(builder);
+        if (!builder.IsFeatureOn(nameof(TokenServerFeatures.TenantOidc)))
+        {
+            return builder;
+        }
+
         var services = builder.Services;
         services.AddDataProtection();
         services.AddHttpClient(HttpClientName)
@@ -90,10 +96,16 @@ public static partial class TenantOidcEndpoints
     /// <summary>
     /// Maps <c>signin/oidc/{provider}</c> (start), <c>/callback</c> (the redirect URI), <c>/signed-out</c> (the post-logout
     /// redirect URI) and <c>/backchannel-logout</c> (the back-channel logout URI); anonymous, left out of the API description.
+    /// Maps nothing while <see cref="TokenServerFeatures.TenantOidc"/> is off.
     /// </summary>
     public static IEndpointRouteBuilder MapJeffOpsTenantOidc(this IEndpointRouteBuilder endpoints)
     {
         ArgumentNullException.ThrowIfNull(endpoints);
+        if (!endpoints.ServiceProvider.GetRequiredService<IOptions<TokenServerOptions>>().Value.Features.TenantOidc)
+        {
+            return endpoints;
+        }
+
         var group = endpoints.MapGroup(Prefix).AllowAnonymous().ExcludeFromDescription();
         group.MapGet("{provider}", StartAsync);
         group.MapGet("{provider}/callback", CallbackAsync);

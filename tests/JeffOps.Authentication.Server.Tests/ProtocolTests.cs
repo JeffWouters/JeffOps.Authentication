@@ -22,7 +22,8 @@ public sealed class DiscoveryTests
         root.GetProperty("code_challenge_methods_supported").EnumerateArray().Select(value => value.GetString()).ShouldContain("S256");
         root.GetProperty("grant_types_supported").EnumerateArray().Select(value => value.GetString())
             .ShouldBe(["authorization_code", "refresh_token", "client_credentials", "urn:ietf:params:oauth:grant-type:device_code", "urn:ietf:params:oauth:grant-type:jwt-bearer", "urn:jeffops:grant-type:pat"], ignoreOrder: true);
-        root.GetProperty("pushed_authorization_request_endpoint").GetString().ShouldBe("https://localhost/connect/par");
+        root.TryGetProperty("pushed_authorization_request_endpoint", out _).ShouldBeFalse("no client here pushes its requests (D32)");
+        root.GetProperty("introspection_endpoint").GetString().ShouldBe("https://localhost/connect/introspect");
         root.GetProperty("device_authorization_endpoint").GetString().ShouldBe("https://localhost/connect/device");
     }
 

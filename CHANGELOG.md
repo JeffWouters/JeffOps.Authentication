@@ -8,6 +8,25 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 ### Security
 
 - `Microsoft.Bcl.Cryptography` pinned to 10.0.16: 10.0.2, pulled in by the token libraries, has a high severity advisory.
+- **Anonymous store growth** (D32). Pushed authorization requests, device and user codes, the OpenIddict client's state
+  tokens (a sign-in at an upstream provider) and authorization codes are deleted every minute once expired longer than
+  `TokenServer:ShortLivedRetention` (default 5 minutes, at most 1 hour) instead of after `PruneAfter` (14 days); refresh
+  and access tokens keep `PruneAfter`. A pushed request lives 90 seconds (was 1 hour), its parameters may add up to 8 KB
+  and its `state` to 512 characters (`invalid_request` above that). `signin/{provider}`, `account/login/discover` and
+  `connect/authorize` refuse a return URL over 2,048 characters or a login hint over 256 with 400.
+- **PAR is opt-in per client** (`ClientDefinition.AllowPushedAuthorization`; `RequirePushedAuthorization` implies it).
+  **Breaking:** a code-flow client no longer gets the PAR permission by default, and while no client may push,
+  `connect/par` isn't served or advertised.
+- **Per-client protocol limits** (D34): the per-client bucket counts only requests of a confidential client whose
+  credentials were verified; every other request naming a client counts per client and caller address, so callers
+  naming a public client can't lock out its users. 429 answers are logged once per window and limit (event 8805,
+  `rate_limit_refused`), not per request.
+
+### Added
+
+- **Feature switches** (`TokenServer:Features`, D33, all on by default): `Introspection`, `ClientCredentials`, `JwtBearer`,
+  `PersonalAccessTokens`, `Scim`, `TenantOidc`, `TenantSaml`. Off, the endpoint isn't served or advertised, the grant is
+  unsupported, the module maps no routes; a client configured with a grant that is off stops the server at startup.
 
 ### Added
 

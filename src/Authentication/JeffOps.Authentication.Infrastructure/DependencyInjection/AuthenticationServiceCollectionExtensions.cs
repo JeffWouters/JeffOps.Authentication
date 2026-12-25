@@ -95,6 +95,8 @@ public static class AuthenticationServiceCollectionExtensions
             .ValidateOnStart();
         services.AddOptions<Abstractions.RateLimiting.RateLimitOptions>().Bind(configuration.GetSection(Abstractions.RateLimiting.RateLimitOptions.SectionName));
         services.TryAddSingleton(provider => new Abstractions.RateLimiting.RequestRateLimiter(provider.GetService<TimeProvider>() ?? TimeProvider.System));
+        services.TryAddSingleton(provider => new RateLimitRefusals(
+            provider.GetService<TimeProvider>() ?? TimeProvider.System, provider.GetRequiredService<ILogger<RateLimitRefusals>>()));
         services.AddMemoryCache();
         services.AddAuthorization(); // The endpoints require it; idempotent when the host adds its own policies.
         services.TryAddEnumerable(ServiceDescriptor.Singleton<Microsoft.AspNetCore.Authorization.IAuthorizationHandler, AccountAudienceHandler>());
@@ -193,7 +195,9 @@ public static class AuthenticationServiceCollectionExtensions
 
                 BoundAccessTokens.Register(server);
                 PushedAuthorizationDpop.Register(server);
+                PushedAuthorizationLimits.Register(server);
                 ProtocolRateLimits.Register(server);
+                ProtocolRateLimits.RegisterAuthenticatedClients(server);
                 ClientAssertionReplay.Register(server);
                 server.UseAspNetCore()
                     .EnableAuthorizationEndpointPassthrough()
@@ -217,9 +221,12 @@ public static class AuthenticationServiceCollectionExtensions
             .Configure<IOptions<TokenServerOptions>, IEnumerable<ExtensionGrantRegistration>>((server, tokenServer, extensions) =>
             {
                 ApplyOptions(server, tokenServer.Value);
-                foreach (var extension in extensions)
+                foreach (var grantType in extensions.Select(extension => tokenServer.Value.ExtensionGrantType(extension.Name)))
                 {
-                    server.GrantTypes.Add(tokenServer.Value.ExtensionGrantType(extension.Name));
+                    if (tokenServer.Value.Features.JwtBearer || grantType != Application.Features.Grants.WorkloadIdentity.WorkloadIdentityGrantHandler.GrantType)
+                    {
+                        server.GrantTypes.Add(grantType);
+                    }
                 }
             });
         services.AddOptions<OpenIddict.Server.AspNetCore.OpenIddictServerAspNetCoreOptions>()
@@ -252,7 +259,30 @@ public static class AuthenticationServiceCollectionExtensions
         server.RefreshTokenLifetime = options.SessionLifetime;
         server.DisableSlidingRefreshTokenExpiration = true;
         server.RefreshTokenReuseLeeway = options.RefreshTokenReuseLeeway;
-        server.GrantTypes.Add(options.PatGrantType);
+
+        // A pushed request is stored, by anyone who names a client that may push: it lives just long enough to be used (D32).
+        server.RequestTokenLifetime = PushedAuthorizationLimits.RequestTokenLifetime;
+
+        // What a deployment switched off isn't served or advertised (D33). PAR is served only while some client may push.
+        if (!options.Clients.Any(client => client.PushesAuthorization))
+        {
+            server.PushedAuthorizationEndpointUris.Clear();
+        }
+
+        if (!options.Features.Introspection)
+        {
+            server.IntrospectionEndpointUris.Clear();
+        }
+
+        if (!options.Features.ClientCredentials)
+        {
+            server.GrantTypes.Remove(GrantTypes.ClientCredentials);
+        }
+
+        if (options.Features.PersonalAccessTokens)
+        {
+            server.GrantTypes.Add(options.PatGrantType);
+        }
 
         foreach (var scope in options.ApiScopes.Keys)
         {
@@ -294,6 +324,23 @@ public static class AuthenticationServiceCollectionExtensions
             {
                 failures.Add("PruneAfter and PruneInterval can't be negative (a zero PruneInterval disables pruning).");
             }
+
+            if (options.ShortLivedRetention < TimeSpan.Zero || options.ShortLivedRetention > TimeSpan.FromHours(1))
+            {
+                failures.Add("ShortLivedRetention must be between zero and 1 hour.");
+            }
+
+            // A grant switched off (Features) can't be one a client relies on: the client would fail at every request.
+            var switchedOff = new (bool On, string GrantType, string Feature)[]
+            {
+                (options.Features.ClientCredentials, OpenIddict.Abstractions.OpenIddictConstants.GrantTypes.ClientCredentials, nameof(TokenServerFeatures.ClientCredentials)),
+                (options.Features.JwtBearer, Application.Features.Grants.WorkloadIdentity.WorkloadIdentityGrantHandler.GrantType, nameof(TokenServerFeatures.JwtBearer)),
+                (options.Features.PersonalAccessTokens, options.PatGrantType, nameof(TokenServerFeatures.PersonalAccessTokens)),
+            };
+            failures.AddRange(options.Clients
+                .SelectMany(client => switchedOff
+                    .Where(feature => !feature.On && client.GrantTypes.Any(grant => string.Equals(grant.Trim(), feature.GrantType, StringComparison.Ordinal)))
+                    .Select(feature => $"Client '{client.ClientId}' has the grant '{feature.GrantType}', which is switched off (Features:{feature.Feature}).")));
 
             if (options.Mfa.StepUpMaxAge < TimeSpan.Zero)
             {

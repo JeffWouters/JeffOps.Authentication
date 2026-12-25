@@ -238,6 +238,9 @@ public sealed class MalformedRequestTests
                 ["JeffOps:TokenServer:Clients:3:Kind"] = "Public",
                 ["JeffOps:TokenServer:Clients:3:GrantTypes:0"] = "urn:ietf:params:oauth:grant-type:device_code",
                 ["JeffOps:TokenServer:Clients:3:Scopes:0"] = "openid",
+
+                // connect/par is served only while some client may push (D32).
+                ["JeffOps:TokenServer:Clients:0:AllowPushedAuthorization"] = "true",
             },
             configure: builder =>
             {

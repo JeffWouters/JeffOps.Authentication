@@ -44,6 +44,12 @@ internal static partial class FederationEndpoints
         IOptions<TokenServerOptions> tokenServer,
         HttpContext context)
     {
+        // The email becomes the provider's login hint, kept with the sign-in's state.
+        if (!Abstractions.Http.SignInInputLimits.Allows(returnUrl, email))
+        {
+            return TooLong();
+        }
+
         var local = LocalOrRoot(returnUrl);
         var client = ClientProviders.ForReturnUrl(tokenServer.Value, local);
         var known = mappers.SelectMany(mapper => mapper.Providers).Select(provider => provider.Name)
@@ -64,6 +70,12 @@ internal static partial class FederationEndpoints
         TimeProvider time,
         HttpContext context)
     {
+        // The return URL and login hint are kept with the sign-in's state until it completes: bounded, for anyone may start one.
+        if (!Abstractions.Http.SignInInputLimits.Allows(returnUrl, login_hint))
+        {
+            return TooLong();
+        }
+
         // Providers tenants registered aren't listed; their own sign-in endpoint checks they exist and may still be used.
         if (!mappers.SelectMany(mapper => mapper.Providers).Any(known => string.Equals(known.Name, provider, StringComparison.Ordinal))
             && !(TenantProviderNames.IsTenantProvider(provider) && challenges.Any(challenge => challenge.Handles(provider))))
@@ -251,6 +263,11 @@ internal static partial class FederationEndpoints
 
     [LoggerMessage(EventId = 8834, Level = LogLevel.Warning, Message = "Provider {Provider} returned no refresh token, so its sessions can't be checked again; the sign-in was refused. Grant this server offline_access at the provider.")]
     private static partial void LogNoRefreshToken(ILogger logger, string provider);
+
+    internal static IResult TooLong() => TypedResults.Problem(
+        statusCode: StatusCodes.Status400BadRequest,
+        title: "The return URL or login hint is too long.",
+        detail: $"A return URL can be at most {Abstractions.Http.SignInInputLimits.MaxReturnUrlLength} characters, a login hint {Abstractions.Http.SignInInputLimits.MaxLoginHintLength}.");
 
     private static IResult BackToLogin(string returnUrl, string error) =>
         Results.Redirect($"{LoginPath}?returnUrl={Uri.EscapeDataString(returnUrl)}&error={Uri.EscapeDataString(error)}");

@@ -11,9 +11,11 @@ using OpenIddict.Server;
 namespace JeffOps.Authentication.Infrastructure.Server;
 
 /// <summary>
-/// Rate limits of the protocol endpoints (docs/DESIGN.md D28, <see cref="RateLimitOptions"/>): per client address and per
-/// client, checked first, before a client secret is hashed or anything is read from the database. Discovery and the key
-/// set aren't limited (they are cacheable and cheap). A refused request gets 429 with <c>Retry-After</c>.
+/// Rate limits of the protocol endpoints (docs/DESIGN.md D28, D34, <see cref="RateLimitOptions"/>): per client address first,
+/// before a client secret is hashed or anything is read from the database; then per client for a confidential client whose
+/// credentials were verified, and per client and address for every other request that names a client. Discovery and the key
+/// set aren't limited (they are cacheable and cheap). A refused request gets 429 with <c>Retry-After</c>; refusals are logged
+/// as counts, once per window and limit (<see cref="RateLimitRefusals"/>).
 /// </summary>
 internal static class ProtocolRateLimits
 {
@@ -36,7 +38,7 @@ internal static class ProtocolRateLimits
                 var wait = TimeSpan.Zero;
                 if (options.Enabled && !limiter.TryAcquire(options.ProtocolPerAddress, RateLimitPartitions.For("protocol-address", ClientAddressPartition.Key(http.HttpContext.Connection.RemoteIpAddress)), out wait))
                 {
-                    await TooManyAsync(response, wait).ConfigureAwait(false);
+                    await TooManyAsync(response, wait, "protocol-address", options.ProtocolPerAddress).ConfigureAwait(false);
                     context.HandleRequest();
                     return;
                 }
@@ -63,21 +65,81 @@ internal static class ProtocolRateLimits
                     return;
                 }
 
-                if (!options.Enabled
-                    || ClientIdOf(http, form) is not { } clientId
-                    || limiter.TryAcquire(options.ProtocolPerClient, RateLimitPartitions.For("protocol-client", clientId), out wait))
+                if (!options.Enabled || ClientIdOf(http, form) is not { } clientId)
                 {
                     return;
                 }
 
-                await TooManyAsync(response, wait).ConfigureAwait(false);
+                // A confidential client presenting credentials is counted once they are verified (below): naming it is not
+                // enough to use up its permits. Everything else that names a client (a public client, a confidential one at
+                // the authorize endpoint, or one without credentials) is counted per client and address, so callers elsewhere
+                // can't lock everyone out of a public client such as a browser app (D34).
+                if (IsConfidential(services, clientId) && PresentsCredentials(http, form))
+                {
+                    context.Transaction.Properties[PendingClientProperty] = clientId;
+                    return;
+                }
+
+                if (limiter.TryAcquire(options.ProtocolPerClient, RateLimitPartitions.For("protocol-client-address", clientId + "\n" + ClientAddressPartition.Key(http.HttpContext.Connection.RemoteIpAddress)), out wait))
+                {
+                    return;
+                }
+
+                await TooManyAsync(response, wait, "protocol-client-address", options.ProtocolPerClient).ConfigureAwait(false);
                 context.HandleRequest();
             })
             // Once the endpoint is known, before anything reads the request.
             .SetOrder(OpenIddictServerHandlers.InferEndpointType.Descriptor.Order + 500)
             .SetType(OpenIddictServerHandlerType.Custom));
 
+    /// <summary>
+    /// The per-client limit of a confidential client, counted once its credentials are verified (a secret or an assertion),
+    /// so only the client itself uses up its permits.
+    /// </summary>
+    public static void RegisterAuthenticatedClients(OpenIddictServerBuilder server) =>
+        server.AddEventHandler<OpenIddictServerEvents.ProcessAuthenticationContext>(handler => handler
+            .UseInlineHandler(async context =>
+            {
+                if (context.IsRejected
+                    || !context.Transaction.Properties.Remove(PendingClientProperty, out var pending) || pending is not string clientId
+                    || !string.Equals(context.ClientId, clientId, StringComparison.Ordinal)
+                    || context.Transaction.GetHttpRequest() is not { } http)
+                {
+                    return;
+                }
+
+                var services = http.HttpContext.RequestServices;
+                var options = services.GetRequiredService<IOptions<RateLimitOptions>>().Value;
+                if (services.GetRequiredService<RequestRateLimiter>().TryAcquire(options.ProtocolPerClient, RateLimitPartitions.For("protocol-client", clientId), out var wait))
+                {
+                    return;
+                }
+
+                await TooManyAsync(http.HttpContext.Response, wait, "protocol-client", options.ProtocolPerClient).ConfigureAwait(false);
+                context.HandleRequest();
+            })
+            // After the client's secret or assertion is verified.
+            .SetOrder(OpenIddictServerHandlers.ValidateClientSecret.Descriptor.Order + 500)
+            .SetType(OpenIddictServerHandlerType.Custom));
+
     private const int Aborted = 0;
+
+    private const string PendingClientProperty = ".jeffops_rate_limit_client";
+
+    private static bool IsConfidential(IServiceProvider services, string clientId) =>
+        Application.Federation.ClientProviders.Find(services.GetRequiredService<IOptions<Application.TokenServerOptions>>().Value, clientId)
+            is { Kind: Application.ClientKind.Confidential };
+
+    /// <summary>Whether the request carries client credentials: HTTP Basic, a <c>client_secret</c> or a <c>client_assertion</c>.</summary>
+    private static bool PresentsCredentials(HttpRequest http, IFormCollection? form) =>
+        AuthenticationHeaderValue.TryParse(http.Headers.Authorization, out var header) && string.Equals(header.Scheme, "Basic", StringComparison.OrdinalIgnoreCase)
+        || (form is not null && (!string.IsNullOrEmpty(form["client_secret"]) || !string.IsNullOrEmpty(form["client_assertion"])));
+
+    private static async Task TooManyAsync(HttpResponse response, TimeSpan wait, string limit, RateLimit rateLimit)
+    {
+        response.HttpContext.RequestServices.GetRequiredService<RateLimitRefusals>().Count(limit, rateLimit.Window);
+        await TooManyAsync(response, wait).ConfigureAwait(false);
+    }
 
     private static Task TooManyAsync(HttpResponse response, TimeSpan wait)
     {
