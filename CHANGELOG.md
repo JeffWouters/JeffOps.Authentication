@@ -25,7 +25,10 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 - **Signing out answers at once** (PERF-AUTHN-V3). The clients holding a grant of the subject are found with one query
   of distinct client ids (no tracked entities, no per-row lookups); the back-channel logouts of a single ended session
   (sign-out, refresh-token reuse) are sent in the background with the same timeout and retries, so a slow client no
-  longer holds the sign-out page. Ending all of an account's sessions still waits for the first attempt.
+  longer holds the sign-out page. Ending all of an account's sessions still waits for the first attempt. At most 32 first
+  attempts run at once (event 8826 when full). Stopping waits for the logouts in flight until the host's shutdown timeout,
+  then cancels them; every logout dropped because of shutdown, also one enqueued after stop, is logged with its client id
+  (event 8825). Nothing is stored.
 - **ETag on discovery and the key set** (PERF-AUTHN-9). Both carry an ETag (a hash of the document) next to the
   five-minute `Cache-Control`; a request with a matching `If-None-Match` is answered 304 without a body.
 - **Cheaper starts** (PERF-AUTHN-12). With `migrateOnStartup`, every SQL Server persistence package reads the pending

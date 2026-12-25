@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
+using JeffOps.Authentication.Application;
 using JeffOps.Authentication.Application.Features.Sessions.EndSession;
+using JeffOps.Authentication.Infrastructure.Server;
 using JeffOps.Authentication.SharedKernel.Handlers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -171,6 +173,110 @@ public sealed class BackchannelLogoutTests
             && message.Contains("OpenIddictAuthorizations", StringComparison.Ordinal)
             && message.Contains("OpenIddictTokens", StringComparison.Ordinal)
             && message.Contains("Subject", StringComparison.Ordinal));
+
+    [Fact]
+    public async Task A_graceful_stop_waits_for_the_logouts_in_flight_and_delivers_them()
+    {
+        var gate = new GatedClients();
+        var logs = new RecordingLogs();
+        await using var host = await StartAsync(gate, logs);
+        var sender = host.Services.GetRequiredService<BackchannelLogoutSender>();
+
+        sender.Enqueue([Client("a")], "subject", "sid-1");
+        await WaitForAsync(() => gate.Attempts == 1);
+        var stop = sender.StopAsync(CancellationToken.None);
+        await Task.Delay(100, TestContext.Current.CancellationToken);
+        stop.IsCompleted.ShouldBeFalse("stopping waits for the send in flight");
+
+        gate.Open();
+        await stop.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        gate.Told.ShouldBe(["a.test"]);
+        logs.Messages.ShouldNotContain(message => message.Contains("dropped", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_logout_still_running_when_shutdown_time_is_up_is_cancelled_and_logged()
+    {
+        var gate = new GatedClients();
+        var logs = new RecordingLogs();
+        await using var host = await StartAsync(gate, logs);
+        var sender = host.Services.GetRequiredService<BackchannelLogoutSender>();
+
+        sender.Enqueue([Client("a")], "subject", "sid-1");
+        await WaitForAsync(() => gate.Attempts == 1);
+        using var shutdown = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        await sender.StopAsync(shutdown.Token).WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        await WaitForAsync(() => logs.Messages.Contains("Back-channel logout to client a dropped: the service is shutting down."));
+        gate.Told.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task A_logout_enqueued_after_stop_is_dropped_and_logged_with_its_client_id_only()
+    {
+        var gate = new GatedClients();
+        var logs = new RecordingLogs();
+        await using var host = await StartAsync(gate, logs);
+        var sender = host.Services.GetRequiredService<BackchannelLogoutSender>();
+        await sender.StopAsync(CancellationToken.None);
+
+        sender.Enqueue([Client("a"), Client("b")], "subject-must-not-be-logged", "sid-must-not-be-logged");
+
+        var dropped = logs.Messages.Where(message => message.Contains("dropped", StringComparison.Ordinal)).ToList();
+        dropped.ShouldBe(["Back-channel logout to client a dropped: the service is shutting down.", "Back-channel logout to client b dropped: the service is shutting down."], ignoreOrder: true);
+        logs.Messages.ShouldNotContain(message => message.Contains("must-not-be-logged", StringComparison.Ordinal));
+        gate.Attempts.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task At_most_32_logouts_are_sent_at_once_and_a_full_sender_says_so()
+    {
+        var gate = new GatedClients();
+        var logs = new RecordingLogs();
+        await using var host = await StartAsync(gate, logs);
+        var sender = host.Services.GetRequiredService<BackchannelLogoutSender>();
+        var clients = Enumerable.Range(0, BackchannelLogoutSender.MaxConcurrentFirstAttempts + 3).Select(i => Client($"c{i}")).ToList();
+
+        sender.Enqueue(clients, "subject", "sid-1");
+        await WaitForAsync(() => gate.Attempts == BackchannelLogoutSender.MaxConcurrentFirstAttempts);
+        await Task.Delay(100, TestContext.Current.CancellationToken);
+        gate.Attempts.ShouldBe(BackchannelLogoutSender.MaxConcurrentFirstAttempts, "the others wait for a free slot");
+        logs.Messages.ShouldContain("32 back-channel logouts are being sent at once; more wait for a free slot.");
+
+        gate.Open();
+        await WaitForAsync(() => gate.Told.Count == clients.Count);
+    }
+
+    private static ClientDefinition Client(string id) => new() { ClientId = id, BackchannelLogoutUri = new Uri($"https://{id}.test/logout") };
+
+    private static Task<TokenServerHost> StartAsync(GatedClients clients, RecordingLogs logs) =>
+        TokenServerHost.StartAsync(configure: builder =>
+        {
+            builder.Services.AddHttpClient("JeffOps.BackchannelLogout").ConfigurePrimaryHttpMessageHandler(() => clients);
+            builder.Services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(logs);
+        });
+
+    /// <summary>Clients that answer only once the gate is opened.</summary>
+    private sealed class GatedClients : HttpMessageHandler
+    {
+        private readonly TaskCompletionSource _open = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _attempts;
+
+        public ConcurrentBag<string> Told { get; } = [];
+
+        public int Attempts => Volatile.Read(ref _attempts);
+
+        public void Open() => _open.TrySetResult();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _attempts);
+            await _open.Task.WaitAsync(cancellationToken);
+            Told.Add(request.RequestUri!.Host);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        }
+    }
 
     /// <summary>Waits (real time, at most 5 s) for a background logout.</summary>
     private static async Task WaitForAsync(Func<bool> done)
