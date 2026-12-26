@@ -103,8 +103,9 @@ public static class AccessContextReader
 
     /// <summary>
     /// Whether the sign-in behind <paramref name="user"/> satisfied step-up and happened at most <paramref name="maxAge"/>
-    /// before <paramref name="now"/> (its <c>auth_time</c>, RFC 9470 <c>max_age</c>). A zero <paramref name="maxAge"/> accepts
-    /// any age; a token without <c>auth_time</c> is never recent.
+    /// before <paramref name="now"/> (RFC 9470 <c>max_age</c>), measured from when the user authenticated
+    /// (<see cref="ClaimNames.AuthenticatedAt"/>), not from <c>auth_time</c>, which a single sign-on answer renews. A zero
+    /// <paramref name="maxAge"/> accepts any age; a token without that claim is never recent.
     /// </summary>
     public static bool IsSteppedUp(ClaimsPrincipal user, ClaimNames names, TimeSpan maxAge, DateTimeOffset now)
     {
@@ -118,7 +119,7 @@ public static class AccessContextReader
             return true;
         }
 
-        return long.TryParse(user.FindFirst(names.AuthenticationTime)?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var seconds)
+        return long.TryParse(user.FindFirst(names.AuthenticatedAt)?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var seconds)
             && seconds >= DateTimeOffset.MinValue.ToUnixTimeSeconds() && seconds <= DateTimeOffset.MaxValue.ToUnixTimeSeconds()
             && now - DateTimeOffset.FromUnixTimeSeconds(seconds) <= maxAge;
     }

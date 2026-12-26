@@ -113,7 +113,8 @@ public sealed class FreshSignInProofTests
     public void When_the_user_authenticated_is_never_later_than_the_sign_in()
     {
         var signedIn = DateTimeOffset.FromUnixTimeSeconds(2000);
-        SignInPrincipal.AuthenticatedAt(SignIn(), ClaimNames.Default).ShouldBe(signedIn, "without its own value: the sign-in");
+        var local = SignInPrincipal.Create(Guid.NewGuid(), AuthenticationStrength.Password, signedIn, ClaimNames.Default, "test", ClientProviders.Local);
+        SignInPrincipal.AuthenticatedAt(local, ClaimNames.Default).ShouldBe(signedIn, "a local sign-in without its own value: the sign-in");
         SignInPrincipal.AuthenticatedAt(SignInPrincipal.WithAuthenticatedAt(SignIn(), Required), ClaimNames.Default).ShouldBe(Required);
         SignInPrincipal.AuthenticatedAt(SignInPrincipal.WithAuthenticatedAt(SignIn(), signedIn.AddHours(1)), ClaimNames.Default).ShouldBe(signedIn);
 
@@ -138,5 +139,65 @@ public sealed class FreshSignInProofTests
         SignInPrincipal.AuthenticationTimeUnknown(unknown).ShouldBeTrue();
         SignInPrincipal.AuthenticatedAt(unknown, ClaimNames.Default).ShouldBeNull();
         SignInPrincipal.AuthenticationTimeUnknown(SignInPrincipal.WithAuthenticatedAt(unknown, earlier)).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void A_provider_s_sign_in_from_before_the_claim_counts_as_unknown_a_local_one_as_its_sign_in()
+    {
+        var at = DateTimeOffset.FromUnixTimeSeconds(2000);
+        var federated = SignInPrincipal.Create(Guid.NewGuid(), AuthenticationStrength.Password, at, ClaimNames.Default, "test", "entra");
+        SignInPrincipal.AuthenticationTimeUnknown(federated).ShouldBeTrue();
+        SignInPrincipal.AuthenticatedAt(federated, ClaimNames.Default).ShouldBeNull();
+
+        foreach (var provider in new[] { ClientProviders.Local, null })
+        {
+            var other = SignInPrincipal.Create(Guid.NewGuid(), AuthenticationStrength.Password, at, ClaimNames.Default, "test", provider);
+            SignInPrincipal.AuthenticationTimeUnknown(other).ShouldBeFalse();
+            SignInPrincipal.AuthenticatedAt(other, ClaimNames.Default).ShouldBe(at);
+        }
+    }
+
+    [Fact]
+    public void A_provider_answer_reuses_the_cookie_s_time_only_for_the_same_account_provider_login_and_no_more_factors()
+    {
+        var names = ClaimNames.Default;
+        var account = Guid.NewGuid();
+        var login = new JeffOps.Authentication.Domain.Accounts.ExternalLoginKey("https://idp.example", "alice");
+        var before = DateTimeOffset.FromUnixTimeSeconds(1500);
+        ClaimsPrincipal Cookie(Guid who, string provider, JeffOps.Authentication.Domain.Accounts.ExternalLoginKey key, AuthenticationStrength strength) =>
+            SignInPrincipal.WithAuthenticatedAt(UpstreamIdentity.BindLogin(
+                SignInPrincipal.Create(who, strength, DateTimeOffset.FromUnixTimeSeconds(2000), names, "test", provider), key), before);
+        ClaimsPrincipal Next(AuthenticationStrength strength) =>
+            UpstreamIdentity.BindLogin(SignInPrincipal.Create(account, strength, DateTimeOffset.FromUnixTimeSeconds(3000), names, "test", "idp"), login);
+        var mfa = new AuthenticationStrength(["pwd", "mfa"]);
+
+        UpstreamIdentity.ReusableAuthenticatedAt(Cookie(account, "idp", login, mfa), Next(mfa), names, login).ShouldBe(before);
+        UpstreamIdentity.ReusableAuthenticatedAt(Cookie(account, "idp", login, mfa), Next(AuthenticationStrength.Password), names, login).ShouldBe(before);
+        UpstreamIdentity.ReusableAuthenticatedAt(null, Next(mfa), names, login).ShouldBeNull();
+        UpstreamIdentity.ReusableAuthenticatedAt(Cookie(Guid.NewGuid(), "idp", login, mfa), Next(mfa), names, login).ShouldBeNull("another account");
+        UpstreamIdentity.ReusableAuthenticatedAt(Cookie(account, "other", login, mfa), Next(mfa), names, login).ShouldBeNull("another provider");
+        UpstreamIdentity.ReusableAuthenticatedAt(Cookie(account, "idp", new JeffOps.Authentication.Domain.Accounts.ExternalLoginKey("https://idp.example", "bob"), mfa), Next(mfa), names, login).ShouldBeNull("another login");
+        UpstreamIdentity.ReusableAuthenticatedAt(Cookie(account, "idp", login, AuthenticationStrength.Password), Next(mfa), names, login)
+            .ShouldBeNull("the new answer has a factor the cookie's sign-in didn't");
+    }
+
+    [Fact]
+    public void Step_up_age_is_measured_from_when_the_user_authenticated_not_from_auth_time()
+    {
+        var names = ClaimNames.Default;
+        var now = DateTimeOffset.FromUnixTimeSeconds(10_000);
+        ClaimsPrincipal Token(params (string Type, string Value)[] claims) =>
+            new(new ClaimsIdentity(claims.Select(claim => new Claim(claim.Type, claim.Value)).Append(new Claim(names.StepUp, names.StepUpSatisfied)), "test"));
+        var recent = now.AddMinutes(-1).ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var old = now.AddHours(-1).ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        JeffOps.Authentication.Abstractions.Access.AccessContextReader.IsSteppedUp(Token((names.AuthenticationTime, recent), (names.AuthenticatedAt, old)), names, TimeSpan.FromMinutes(15), now)
+            .ShouldBeFalse("a recent sign-in, an old authentication");
+        JeffOps.Authentication.Abstractions.Access.AccessContextReader.IsSteppedUp(Token((names.AuthenticationTime, recent), (names.AuthenticatedAt, recent)), names, TimeSpan.FromMinutes(15), now)
+            .ShouldBeTrue();
+        JeffOps.Authentication.Abstractions.Access.AccessContextReader.IsSteppedUp(Token((names.AuthenticationTime, recent)), names, TimeSpan.FromMinutes(15), now)
+            .ShouldBeFalse("without it, never recent");
+        JeffOps.Authentication.Abstractions.Access.AccessContextReader.IsSteppedUp(Token((names.AuthenticationTime, recent)), names, TimeSpan.Zero, now)
+            .ShouldBeTrue("no age asked");
     }
 }

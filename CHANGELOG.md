@@ -29,7 +29,9 @@ The next release is 0.3.0-alpha (`VersionPrefix` in `src/Directory.Build.props`;
   from its session renewed `step_up`. The sign-in cookie now carries `SignInPrincipal.AuthenticatedAtClaim`
   (`jeffops:authenticated_at`): the provider's `auth_time` / `AuthnInstant` for a provider sign-in, now for a local one
   and for a fresh round whose provider doesn't say; otherwise no fresher than the browser's earlier sign-in to the same
-  account. The `step_up` claim and the authorize endpoint's `max_age` check use it. Issued ID and access tokens carry it
+  account through the same provider and login, adding no factor (else unknown). The `step_up` claim and the authorize
+  endpoint's `max_age` check use it; `AccessContextReader.IsSteppedUp(…, maxAge, now)` measures its age from it (missing:
+  never recent), and tenant-switch tokens copy it. A provider's sign-in cookie from before counts as unknown. Issued ID and access tokens carry it
   as a new NumericDate claim `jeffops:authenticated_at`; `auth_time` is unchanged (this server's sign-in, which the
   session's lifetime and revocation count from, and which the kit hands to products). Fail closed: a provider with
   `RequireAuthTime` is refused for any answer without `auth_time`, fresh or not; with no time to go by at all, tokens

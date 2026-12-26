@@ -109,7 +109,7 @@ public sealed class SessionBuilder(ITenantDirectory tenants, ClaimNames names, I
 
         if (!authenticationTimeUnknown)
         {
-            claims.Add(new(SignInPrincipal.AuthenticatedAtClaim, authenticated.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64));
+            claims.Add(new(names.AuthenticatedAt, authenticated.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64));
         }
 
         if (!string.IsNullOrEmpty(account.DisplayName))

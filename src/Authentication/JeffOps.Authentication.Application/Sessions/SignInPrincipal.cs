@@ -125,9 +125,16 @@ public static class SignInPrincipal
                 : signedInAt;
     }
 
-    /// <summary>Whether the sign-in's authentication time is recorded as unknown (<see cref="UnknownAuthenticationTime"/>).</summary>
+    /// <summary>
+    /// Whether nobody knows when the user behind the sign-in authenticated: recorded as unknown
+    /// (<see cref="UnknownAuthenticationTime"/>), or a provider's sign-in from before <see cref="AuthenticatedAtClaim"/> existed
+    /// (its time is the callback's, which a single sign-on answer may have set). A local sign-in without the claim, or one
+    /// that doesn't name its provider, counts as authenticated at its sign-in.
+    /// </summary>
     public static bool AuthenticationTimeUnknown(ClaimsPrincipal? principal) =>
-        string.Equals(principal?.FindFirst(AuthenticatedAtClaim)?.Value, UnknownAuthenticationTime, StringComparison.Ordinal);
+        principal?.FindFirst(AuthenticatedAtClaim)?.Value is { } value
+            ? string.Equals(value, UnknownAuthenticationTime, StringComparison.Ordinal)
+            : ProviderOf(principal) is { Length: > 0 } provider && !string.Equals(provider, Federation.ClientProviders.Local, StringComparison.Ordinal);
 
     /// <summary>
     /// When a provider's callback says the user authenticated (D37): the provider's own time when it gives one (never later than

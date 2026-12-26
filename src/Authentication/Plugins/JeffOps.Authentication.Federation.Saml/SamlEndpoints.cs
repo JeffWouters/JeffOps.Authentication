@@ -264,12 +264,10 @@ public static partial class SamlEndpoints
         var principal = SignInPrincipal.Create(signedIn.Value.AccountId, signedIn.Value.Strength, saml.Time.GetUtcNow(), names, scheme, provider);
 
         // When the user authenticated: the assertion's AuthnInstant, not now (D37); without one, no fresher than the browser's
-        // sign-in to this account.
+        // sign-in through this provider and login (UpstreamIdentity.ReusableAuthenticatedAt), otherwise unknown.
         var current = await context.AuthenticateAsync(scheme).ConfigureAwait(false);
-        var existing = current.Succeeded && Guid.TryParse(current.Principal?.FindFirst(names.Subject)?.Value, out var currentAccount)
-            && currentAccount == signedIn.Value.AccountId
-                ? SignInPrincipal.AuthenticatedAt(current.Principal, names)
-                : null;
+        Application.Federation.UpstreamIdentity.BindLogin(principal, identity.Value.Login);
+        var existing = Application.Federation.UpstreamIdentity.ReusableAuthenticatedAt(current.Succeeded ? current.Principal : null, principal, names, identity.Value.Login);
         SignInPrincipal.WithAuthenticatedAt(principal, SignInPrincipal.ProviderAuthenticatedAt(authenticatedAt, saml.Time.GetUtcNow(), freshRound: false, existing));
 
         // The answer to a fresh round the challenge asked for (ForceAuthn, AuthnInstant present and checked above) proves a fresh

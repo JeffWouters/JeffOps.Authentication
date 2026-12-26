@@ -311,12 +311,10 @@ public static partial class TenantOidcEndpoints
         var principal = SignInPrincipal.Create(signedIn.Value.AccountId, signedIn.Value.Strength, now, names, scheme, provider);
 
         // When the user authenticated: the provider's auth_time, not now (D37); without one, no fresher than the browser's sign-in
-        // to this account.
+        // through this provider and login (UpstreamIdentity.ReusableAuthenticatedAt), otherwise unknown.
         var current = await context.AuthenticateAsync(scheme).ConfigureAwait(false);
-        var existing = current.Succeeded && Guid.TryParse(current.Principal?.FindFirst(names.Subject)?.Value, out var currentAccount)
-            && currentAccount == signedIn.Value.AccountId
-                ? SignInPrincipal.AuthenticatedAt(current.Principal, names)
-                : null;
+        UpstreamIdentity.BindLogin(principal, identity.Login);
+        var existing = UpstreamIdentity.ReusableAuthenticatedAt(current.Succeeded ? current.Principal : null, principal, names, identity.Login);
         SignInPrincipal.WithAuthenticatedAt(principal, SignInPrincipal.ProviderAuthenticatedAt(providerAuthenticatedAt, now, freshRound: false, existing));
 
         // The answer to a fresh round the challenge asked for (asked with prompt=login and max_age, auth_time present and checked

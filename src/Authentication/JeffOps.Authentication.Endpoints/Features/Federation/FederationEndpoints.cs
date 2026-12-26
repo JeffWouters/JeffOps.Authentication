@@ -301,10 +301,8 @@ internal static partial class FederationEndpoints
         // single sign-on session renews neither max_age nor step-up. A silent round keeps the browser's value; a provider that
         // doesn't say counts as now only for a fresh round, otherwise as no fresher than the browser's sign-in to this account,
         // and as unknown without one (no auth_time, no step-up, max_age unmet).
-        var existing = current.Succeeded && Guid.TryParse(current.Principal?.FindFirst(names.Subject)?.Value, out var currentAccount)
-            && currentAccount == signedIn.Value.AccountId
-                ? SignInPrincipal.AuthenticatedAt(current.Principal, names)
-                : null;
+        UpstreamIdentity.BindLogin(signIn, identity.Value.Login);
+        var existing = UpstreamIdentity.ReusableAuthenticatedAt(current.Succeeded ? current.Principal : null, signIn, names, identity.Value.Login);
         SignInPrincipal.WithAuthenticatedAt(signIn, silent && existing is { } kept
             ? kept
             : SignInPrincipal.ProviderAuthenticatedAt(providerAuthenticatedAt, now, freshRound: freshMarker is not null, existing));

@@ -52,6 +52,13 @@ public sealed record ClaimNames
     /// <summary>Time of the original interactive sign-in, the basis of the absolute session lifetime.</summary>
     public string AuthenticationTime { get; init; } = "auth_time";
 
+    /// <summary>
+    /// When the user last actually authenticated (NumericDate), which may be earlier than <see cref="AuthenticationTime"/>: a
+    /// provider's single sign-on answer signs in again without authenticating the user. Absent when nobody knows: treat as
+    /// stale. Step-up age is measured from it.
+    /// </summary>
+    public string AuthenticatedAt { get; init; } = "jeffops:authenticated_at";
+
     /// <summary>The kind of credential the token was minted from (for example <c>pat</c>).</summary>
     public string CredentialType { get; init; } = "cred";
 

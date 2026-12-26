@@ -42,7 +42,7 @@ public sealed class RefreshSessionHandler(
         // (jeffops:authenticated_at). Without that claim (nobody knew, or a grant from before it existed) it is unknown: no
         // step-up, fail closed.
         var signedInAt = DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(signedInSeconds, 0, 253402300799));
-        DateTimeOffset? authenticatedAt = long.TryParse(stored.FindFirst(SignInPrincipal.AuthenticatedAtClaim)?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var authenticatedSeconds)
+        DateTimeOffset? authenticatedAt = long.TryParse(stored.FindFirst(names.AuthenticatedAt)?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var authenticatedSeconds)
             ? DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(authenticatedSeconds, 0, 253402300799))
             : null;
 

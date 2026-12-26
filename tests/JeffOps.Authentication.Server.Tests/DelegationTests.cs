@@ -394,6 +394,12 @@ public sealed class DelegationTests : IAsyncLifetime
         switched.Claims("lvl").ShouldBe(["Delegated"]);
         switched.Claims("dlg_scope").ShouldBe(["admin"]);
 
+        // When the partner authenticated (D37) comes along, so a step-up age check on the switched token measures it.
+        var actorAuthenticated = new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(partnerToken).Claims
+            .Where(claim => claim.Type == "jeffops:authenticated_at").Select(claim => claim.Value).ToList();
+        actorAuthenticated.ShouldNotBeEmpty();
+        switched.Claims("jeffops:authenticated_at").ShouldBe(actorAuthenticated);
+
         (await MintTenantSwitchAsync(PlatformTenant, partnerToken)).Code.ShouldBe("grant_invalid");
         (await MintTenantSwitchAsync(CustomerTenant, switched.AccessToken)).Code.ShouldBe("home_session_required");
     }
