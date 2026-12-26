@@ -246,6 +246,13 @@ internal static partial class FederationEndpoints
             return Failed(FreshSignIn.ReauthenticationRequired);
         }
 
+        // A provider that must say when it authenticated the user (RequireAuthTime) and doesn't: refused for any round, fresh or
+        // not (D37, fail closed), so no sign-in from it ever has to guess its authentication time.
+        if (providerInfo.RequireAuthTime && providerAuthenticatedAt is null)
+        {
+            return Failed(FreshSignIn.ReauthenticationRequired);
+        }
+
         var identity = mapper.Map(provider, principal);
         if (identity.IsFailure)
         {
@@ -292,7 +299,8 @@ internal static partial class FederationEndpoints
 
         // When the user authenticated (D37): the provider's own time, not the callback's, so an answer from the provider's
         // single sign-on session renews neither max_age nor step-up. A silent round keeps the browser's value; a provider that
-        // doesn't say counts as now only for a fresh round, otherwise as no fresher than the browser's sign-in to this account.
+        // doesn't say counts as now only for a fresh round, otherwise as no fresher than the browser's sign-in to this account,
+        // and as unknown without one (no auth_time, no step-up, max_age unmet).
         var existing = current.Succeeded && Guid.TryParse(current.Principal?.FindFirst(names.Subject)?.Value, out var currentAccount)
             && currentAccount == signedIn.Value.AccountId
                 ? SignInPrincipal.AuthenticatedAt(current.Principal, names)

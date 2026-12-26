@@ -90,7 +90,8 @@ internal static class ProtocolEndpoints
         var provider = SignInPrincipal.ProviderOf(signedIn.Principal);
         var mustSignInAgain = !signedIn.Succeeded
             || (!reauthenticated && request.HasPromptValue(PromptValues.Login))
-            || (!reauthenticated && request.MaxAge is { } maxAge && authenticatedAt is { } at && now - at > TimeSpan.FromSeconds(maxAge))
+            // An unknown authentication time (D37) never meets max_age: sign in again (prompt=none: login_required).
+            || (!reauthenticated && request.MaxAge is { } maxAge && (authenticatedAt is not { } at || now - at > TimeSpan.FromSeconds(maxAge)))
             || (freshAfter is { } after && !FreshFor(after))
             || !ClientProviders.Allows(client, provider);
         var mustSignIn = mustSignInAgain || contextsMissing;
@@ -202,7 +203,8 @@ internal static class ProtocolEndpoints
         var strength = new AuthenticationStrength(signedIn.Principal.FindAll(names.AuthenticationMethods).Select(claim => claim.Value));
         var result = await startSession.HandleAsync(
             new StartSessionCommand(accountId, strength, signedInAt ?? now, request.GetScopes(), TenantHintOf(request), SignInPrincipal.SessionId(signedIn.Principal, names),
-                UpstreamIdentity.FromSignIn(signedIn.Principal, client, names), request.ClientId, authenticatedAt),
+                UpstreamIdentity.FromSignIn(signedIn.Principal, client, names), request.ClientId, authenticatedAt,
+                SignInPrincipal.AuthenticationTimeUnknown(signedIn.Principal)),
             context.RequestAborted).ConfigureAwait(false);
 
         if (result.IsFailure && result.Error.Code is GrantErrors.SessionRevoked or GrantErrors.SessionExpired)
@@ -400,7 +402,7 @@ internal static class ProtocolEndpoints
         var session = await startSession.HandleAsync(
             new StartSessionCommand(accountId, strength, SignInPrincipal.SignedInAt(signedIn.Principal, names) ?? time.GetUtcNow(), code.GetScopes(), null, SignInPrincipal.SessionId(signedIn.Principal, names),
                 UpstreamIdentity.FromSignIn(signedIn.Principal, ClientProviders.Find(options.Value, code.GetClaim(Claims.ClientId)), names), code.GetClaim(Claims.ClientId),
-                SignInPrincipal.AuthenticatedAt(signedIn.Principal, names)),
+                SignInPrincipal.AuthenticatedAt(signedIn.Principal, names), SignInPrincipal.AuthenticationTimeUnknown(signedIn.Principal)),
             context.RequestAborted).ConfigureAwait(false);
         if (session.IsFailure)
         {

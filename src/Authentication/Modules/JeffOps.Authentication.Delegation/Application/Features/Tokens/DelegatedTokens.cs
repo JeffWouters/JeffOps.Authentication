@@ -56,10 +56,8 @@ internal static class ActorTokens
     public static Error Invalid(string message) => Error.Unauthorized(DelegationErrors.GrantInvalid, message);
 
     /// <summary>Whether the actor's session was ended (sign-out everywhere, a credential change) after the actor token was issued.</summary>
-    // The session's own sign-in time counts (SignInPrincipal.SessionSignedInClaim, D37); a token from before carries only
-    // auth_time, which was the sign-in.
     public static bool SessionRevoked(JeffOps.Authentication.Domain.Accounts.Account account, ClaimsPrincipal actor, ClaimNames names) =>
-        account.IsSessionRevoked(long.TryParse((actor.FindFirst(JeffOps.Authentication.Application.Sessions.SignInPrincipal.SessionSignedInClaim) ?? actor.FindFirst(names.AuthenticationTime))?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var authTime)
+        account.IsSessionRevoked(long.TryParse(actor.FindFirst(names.AuthenticationTime)?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var authTime)
             ? DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(authTime, 0, 253402300799))
             : DateTimeOffset.UnixEpoch);
 

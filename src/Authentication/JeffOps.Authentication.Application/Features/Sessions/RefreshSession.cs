@@ -33,18 +33,19 @@ public sealed class RefreshSessionHandler(
         ArgumentNullException.ThrowIfNull(command);
         var stored = command.Stored;
 
-        if (!long.TryParse(stored.FindFirst(names.AuthenticationTime)?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var authenticatedSeconds))
+        if (!long.TryParse(stored.FindFirst(names.AuthenticationTime)?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var signedInSeconds))
         {
             return Error.Unauthorized(GrantErrors.SessionExpired, "This session has no recorded sign-in time. Sign in again.");
         }
 
-        // D37: the session's lifetime and revocation count from its sign-in (jeffops:signed_in), auth_time and step-up from when
-        // the user authenticated. A grant from before carries only auth_time, which was the sign-in.
-        var authenticatedAt = DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(authenticatedSeconds, 0, 253402300799));
-        var signedInAt = long.TryParse(stored.FindFirst(SignInPrincipal.SessionSignedInClaim)?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var signedInSeconds)
-            && DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(signedInSeconds, 0, 253402300799)) is var session && session > authenticatedAt
-                ? session
-                : authenticatedAt;
+        // D37: the session's lifetime and revocation count from its sign-in (auth_time), step-up from when the user authenticated
+        // (jeffops:authenticated_at). Without that claim (nobody knew, or a grant from before it existed) it is unknown: no
+        // step-up, fail closed.
+        var signedInAt = DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(signedInSeconds, 0, 253402300799));
+        DateTimeOffset? authenticatedAt = long.TryParse(stored.FindFirst(SignInPrincipal.AuthenticatedAtClaim)?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var authenticatedSeconds)
+            ? DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(authenticatedSeconds, 0, 253402300799))
+            : null;
+
         var lifetime = options.Value.SessionLifetimeOf(command.ClientId);
         if (SessionLifetime.HasExpired(signedInAt, time.GetUtcNow(), lifetime))
         {
@@ -94,7 +95,7 @@ public sealed class RefreshSessionHandler(
             return standing.Error;
         }
 
-        var claims = sessions.UserClaims(account, strength, signedInAt, standing.Value, authenticatedAt);
+        var claims = sessions.UserClaims(account, strength, signedInAt, standing.Value, authenticatedAt, authenticationTimeUnknown: authenticatedAt is null);
         if (sessionId is not null)
         {
             claims.Add(new Claim(names.SessionId, sessionId));

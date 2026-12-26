@@ -132,6 +132,11 @@ public sealed class FreshSignInProofTests
         SignInPrincipal.ProviderAuthenticatedAt(now.AddHours(1), now, freshRound: false, existing: null).ShouldBe(now, "never in the future");
         SignInPrincipal.ProviderAuthenticatedAt(null, now, freshRound: true, existing: earlier).ShouldBe(now);
         SignInPrincipal.ProviderAuthenticatedAt(null, now, freshRound: false, existing: earlier).ShouldBe(earlier, "no fresher than before");
-        SignInPrincipal.ProviderAuthenticatedAt(null, now, freshRound: false, existing: null).ShouldBe(now, "a first sign-in: nothing older to keep");
+        SignInPrincipal.ProviderAuthenticatedAt(null, now, freshRound: false, existing: null).ShouldBeNull("nothing to go by: unknown, never now");
+
+        var unknown = SignInPrincipal.WithAuthenticatedAt(SignIn(), null);
+        SignInPrincipal.AuthenticationTimeUnknown(unknown).ShouldBeTrue();
+        SignInPrincipal.AuthenticatedAt(unknown, ClaimNames.Default).ShouldBeNull();
+        SignInPrincipal.AuthenticationTimeUnknown(SignInPrincipal.WithAuthenticatedAt(unknown, earlier)).ShouldBeFalse();
     }
 }

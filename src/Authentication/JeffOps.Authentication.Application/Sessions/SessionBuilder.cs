@@ -85,11 +85,14 @@ public sealed class SessionBuilder(ITenantDirectory tenants, ClaimNames names, I
         UserClaims(account, strength, signedInAt, standing, authenticatedAt: null);
 
     /// <summary>
-    /// The claims of an interactive user session (D37): <c>auth_time</c> and step-up go by when the user authenticated
-    /// (<paramref name="authenticatedAt"/>, never later than the sign-in; null: the sign-in), the session's lifetime by
-    /// <paramref name="signedInAt"/>, carried as <see cref="SignInPrincipal.SessionSignedInClaim"/>.
+    /// The claims of an interactive user session (D37): <c>auth_time</c> is this server's sign-in
+    /// (<paramref name="signedInAt"/>, which the session's lifetime and revocation count from); when the user actually
+    /// authenticated (<paramref name="authenticatedAt"/>, never later than the sign-in; null: the sign-in) goes in
+    /// <see cref="SignInPrincipal.AuthenticatedAtClaim"/> and decides step-up. With <paramref name="authenticationTimeUnknown"/>,
+    /// that claim is left out and there is no step-up.
     /// </summary>
-    public List<Claim> UserClaims(Account account, AuthenticationStrength strength, DateTimeOffset signedInAt, TenantStanding standing, DateTimeOffset? authenticatedAt)
+    public List<Claim> UserClaims(
+        Account account, AuthenticationStrength strength, DateTimeOffset signedInAt, TenantStanding standing, DateTimeOffset? authenticatedAt, bool authenticationTimeUnknown = false)
     {
         ArgumentNullException.ThrowIfNull(account);
         ArgumentNullException.ThrowIfNull(strength);
@@ -101,9 +104,13 @@ public sealed class SessionBuilder(ITenantDirectory tenants, ClaimNames names, I
             new(names.Subject, account.Id.ToString()),
             new(names.Email, account.Email),
             new(EmailVerifiedClaim.Type, EmailVerifiedClaim.Value(account.EmailVerified), System.Security.Claims.ClaimValueTypes.Boolean),
-            new(names.AuthenticationTime, authenticated.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64),
-            new(SignInPrincipal.SessionSignedInClaim, signedInAt.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64),
+            new(names.AuthenticationTime, signedInAt.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64),
         };
+
+        if (!authenticationTimeUnknown)
+        {
+            claims.Add(new(SignInPrincipal.AuthenticatedAtClaim, authenticated.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64));
+        }
 
         if (!string.IsNullOrEmpty(account.DisplayName))
         {
@@ -113,7 +120,7 @@ public sealed class SessionBuilder(ITenantDirectory tenants, ClaimNames names, I
         claims.AddRange(strength.Methods.Select(method => new Claim(names.AuthenticationMethods, method)));
 
         // Step-up only while the multi-factor sign-in is recent (MfaOptions.StepUpMaxAge): a refresh later drops it.
-        if (Mfa.SatisfiesStepUp(strength, authenticated, time.GetUtcNow()))
+        if (!authenticationTimeUnknown && Mfa.SatisfiesStepUp(strength, authenticated, time.GetUtcNow()))
         {
             claims.Add(new Claim(names.StepUp, names.StepUpSatisfied));
         }

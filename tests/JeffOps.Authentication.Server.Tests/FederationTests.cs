@@ -865,7 +865,8 @@ public sealed class FederationTests
     public async Task An_answer_from_the_provider_s_single_sign_on_session_renews_neither_auth_time_nor_step_up()
     {
         // D37: a sign-in round the user didn't take part in (the provider answered from its session) signs the browser in
-        // again, but the tokens keep the provider's own, older authentication time; only a fresh round renews it.
+        // again (auth_time: that sign-in), but jeffops:authenticated_at keeps the provider's own, older time and step-up goes
+        // by it; only a fresh round renews it.
         await using var upstream = await StartUpstreamAsync();
         await using var downstream = await StartDownstreamAsync(upstream);
         var lin = await upstream.CreateAccountAsync("lin@upstream.example");
@@ -873,7 +874,8 @@ public sealed class FederationTests
         var authenticated = upstream.Time.GetUtcNow();
         await SignInThroughUpstreamAsync(downstream, upstream, browser, lin.Id);
         var first = await TokensAsync(downstream, browser);
-        first.Claims("auth_time").ShouldBe([authenticated.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+        first.Claims("auth_time").ShouldBe([downstream.Time.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+        first.Claims(SignInPrincipal.AuthenticatedAtClaim).ShouldBe([authenticated.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)]);
         first.Claims("step_up").ShouldBe(["mfa"]);
 
         // An hour later the browser goes through the provider again; it answers from its session of an hour ago.
@@ -881,7 +883,9 @@ public sealed class FederationTests
         upstream.Time.Advance(TimeSpan.FromHours(1));
         (await SignInThroughUpstreamAsync(downstream, upstream, browser, lin.Id, upstreamAuthenticatedAt: authenticated)).Headers.Location!.OriginalString.ShouldBe("/done");
         var again = await TokensAsync(downstream, browser);
-        again.Claims("auth_time").ShouldBe([authenticated.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)],
+        again.Claims("auth_time").ShouldBe([downstream.Time.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)],
+            "auth_time is this server's sign-in");
+        again.Claims(SignInPrincipal.AuthenticatedAtClaim).ShouldBe([authenticated.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)],
             "the callback's own time is not when the user authenticated");
         again.Claims("step_up").ShouldBeEmpty("step-up goes by the authentication, an hour old");
 
@@ -894,7 +898,7 @@ public sealed class FederationTests
         var code = await browser.GetAsync(downstream, returnUrl);
         code.Headers.Location!.OriginalString.ShouldStartWith(TokenServerHost.BffRedirect + "?code=");
         var renewed = await RedeemAsync(downstream, code.Headers.Location, verifier);
-        renewed.Claims("auth_time").ShouldBe([upstream.Time.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+        renewed.Claims(SignInPrincipal.AuthenticatedAtClaim).ShouldBe([upstream.Time.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)]);
         renewed.Claims("step_up").ShouldBe(["mfa"]);
     }
 

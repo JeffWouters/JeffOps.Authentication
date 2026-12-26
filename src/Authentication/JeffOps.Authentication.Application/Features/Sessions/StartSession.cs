@@ -19,6 +19,7 @@ namespace JeffOps.Authentication.Application.Features.Sessions.StartSession;
 /// <param name="Upstream">What the client receives of the provider's answer (<see cref="JeffOps.Authentication.Application.Federation.UpstreamIdentity"/>).</param>
 /// <param name="ClientId">The client the session is for: its own session lifetime applies.</param>
 /// <param name="AuthenticatedAt">When the user last actually authenticated (D37), for <c>auth_time</c> and step-up; null: <paramref name="SignedInAt"/>.</param>
+/// <param name="AuthenticationTimeUnknown">Nobody knows when the user authenticated (D37): no <c>auth_time</c>, no step-up.</param>
 public sealed record StartSessionCommand(
     Guid AccountId,
     AuthenticationStrength Strength,
@@ -28,7 +29,8 @@ public sealed record StartSessionCommand(
     string? SessionId = null,
     IReadOnlyList<System.Security.Claims.Claim>? Upstream = null,
     string? ClientId = null,
-    DateTimeOffset? AuthenticatedAt = null);
+    DateTimeOffset? AuthenticatedAt = null,
+    bool AuthenticationTimeUnknown = false);
 
 public sealed class StartSessionHandler(
     IAccountRepository accounts,
@@ -92,7 +94,7 @@ public sealed class StartSessionHandler(
             return standing.Error;
         }
 
-        var claims = sessions.UserClaims(account, command.Strength, command.SignedInAt, standing.Value, command.AuthenticatedAt);
+        var claims = sessions.UserClaims(account, command.Strength, command.SignedInAt, standing.Value, command.AuthenticatedAt, command.AuthenticationTimeUnknown);
         if (command.SessionId is { } sessionId)
         {
             claims.Add(new System.Security.Claims.Claim(names.SessionId, sessionId));

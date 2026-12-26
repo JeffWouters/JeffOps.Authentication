@@ -24,19 +24,25 @@ The next release is 0.3.0-alpha (`VersionPrefix` in `src/Directory.Build.props`;
   that carries it, so a return URL whose required time lies a few seconds ahead (no `prompt=login` sent) never gets one.
   **Behaviour change:** tenant OIDC and SAML providers now fail a fresh round (`reauthentication_required`) whose answer has
   no `auth_time` / `AuthnInstant`, and never stamp without one.
-- **Tokens' `auth_time` and step-up go by when the user authenticated** (D37). A federation callback took the callback's
-  own time as `auth_time`, so a round the provider answered from its session gave a token with `auth_time` = now and a
-  renewed `step_up`, and a client's step-up that reads `auth_time` never asked again. The sign-in cookie now also carries
-  `SignInPrincipal.AuthenticatedAtClaim` (`jeffops:authenticated_at`): the provider's `auth_time` / `AuthnInstant` for a
-  provider sign-in, now for a local one and for a fresh round whose provider doesn't say; otherwise no fresher than the
-  browser's earlier sign-in to the same account. Issued tokens' `auth_time`, the `step_up` claim and the authorize
-  endpoint's `max_age` check use it; the session's lifetime and revocation still count from the sign-in, which tokens
-  now carry as `jeffops:signed_in` (`SignInPrincipal.SessionSignedInClaim`; refresh tokens issued before fall back to
-  `auth_time`). `StartSessionCommand` has a new optional `AuthenticatedAt`; `SessionBuilder.UserClaims` a new overload.
+- **Step-up and `max_age` go by when the user authenticated; tokens say so in `jeffops:authenticated_at`** (D37). A
+  federation callback signed the browser in "now", and step-up and `max_age` followed, so a round the provider answered
+  from its session renewed `step_up`. The sign-in cookie now carries `SignInPrincipal.AuthenticatedAtClaim`
+  (`jeffops:authenticated_at`): the provider's `auth_time` / `AuthnInstant` for a provider sign-in, now for a local one
+  and for a fresh round whose provider doesn't say; otherwise no fresher than the browser's earlier sign-in to the same
+  account. The `step_up` claim and the authorize endpoint's `max_age` check use it. Issued ID and access tokens carry it
+  as a new NumericDate claim `jeffops:authenticated_at`; `auth_time` is unchanged (this server's sign-in, which the
+  session's lifetime and revocation count from, and which the kit hands to products). Fail closed: a provider with
+  `RequireAuthTime` is refused for any answer without `auth_time`, fresh or not; with no time to go by at all, tokens
+  carry no `jeffops:authenticated_at` and no `step_up`, and any `max_age` is unmet (sign in again; `prompt=none`:
+  `login_required`). A refresh token without the claim (unknown, or issued before) refreshes without `step_up`.
+  **Relying parties** that need when the user authenticated read `jeffops:authenticated_at` and treat its absence as
+  stale. `StartSessionCommand` has new optional `AuthenticatedAt` and `AuthenticationTimeUnknown`;
+  `SessionBuilder.UserClaims` a new overload.
 - **`RequireAuthTime` per provider** (Entra and OIDC providers, default off): a fresh round whose ID token has no
   `auth_time` is refused (`reauthentication_required`) instead of trusting the provider to have honoured `prompt=login`.
-  Turn it on only for a provider that sends `auth_time` (Entra: the optional ID token claim). Turning it off again for
-  such a provider reopens the fresh-sign-in bypass for answers without `auth_time`.
+  Turn it on only for a provider that sends `auth_time` (Entra: the optional ID token claim). With it on, any answer
+  without `auth_time` is refused, fresh round or not (D37). Turning it off again for such a provider reopens the
+  fresh-sign-in bypass for answers without `auth_time`.
 
 ### Performance
 
