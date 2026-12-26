@@ -60,6 +60,10 @@ internal static class ProtocolEndpoints
 
         var signedIn = await context.AuthenticateAsync(signInScheme).ConfigureAwait(false);
         var signedInAt = SignInPrincipal.SignedInAt(signedIn.Principal, names);
+
+        // When the user last actually authenticated (D37), which a provider's single sign-on answer doesn't renew: max_age, the
+        // tokens' auth_time and step-up go by it; the session's lifetime and revocation by the sign-in.
+        var authenticatedAt = SignInPrincipal.AuthenticatedAt(signedIn.Principal, names);
         var now = time.GetUtcNow();
 
         // Coming back from a sign-in that prompt=login or max_age asked for: it must have happened after that time. The URL's
@@ -86,7 +90,7 @@ internal static class ProtocolEndpoints
         var provider = SignInPrincipal.ProviderOf(signedIn.Principal);
         var mustSignInAgain = !signedIn.Succeeded
             || (!reauthenticated && request.HasPromptValue(PromptValues.Login))
-            || (!reauthenticated && request.MaxAge is { } maxAge && signedInAt is { } at && now - at > TimeSpan.FromSeconds(maxAge))
+            || (!reauthenticated && request.MaxAge is { } maxAge && authenticatedAt is { } at && now - at > TimeSpan.FromSeconds(maxAge))
             || (freshAfter is { } after && !FreshFor(after))
             || !ClientProviders.Allows(client, provider);
         var mustSignIn = mustSignInAgain || contextsMissing;
@@ -198,7 +202,7 @@ internal static class ProtocolEndpoints
         var strength = new AuthenticationStrength(signedIn.Principal.FindAll(names.AuthenticationMethods).Select(claim => claim.Value));
         var result = await startSession.HandleAsync(
             new StartSessionCommand(accountId, strength, signedInAt ?? now, request.GetScopes(), TenantHintOf(request), SignInPrincipal.SessionId(signedIn.Principal, names),
-                UpstreamIdentity.FromSignIn(signedIn.Principal, client, names), request.ClientId),
+                UpstreamIdentity.FromSignIn(signedIn.Principal, client, names), request.ClientId, authenticatedAt),
             context.RequestAborted).ConfigureAwait(false);
 
         if (result.IsFailure && result.Error.Code is GrantErrors.SessionRevoked or GrantErrors.SessionExpired)
@@ -395,7 +399,8 @@ internal static class ProtocolEndpoints
         var strength = new AuthenticationStrength(signedIn.Principal!.FindAll(names.AuthenticationMethods).Select(claim => claim.Value));
         var session = await startSession.HandleAsync(
             new StartSessionCommand(accountId, strength, SignInPrincipal.SignedInAt(signedIn.Principal, names) ?? time.GetUtcNow(), code.GetScopes(), null, SignInPrincipal.SessionId(signedIn.Principal, names),
-                UpstreamIdentity.FromSignIn(signedIn.Principal, ClientProviders.Find(options.Value, code.GetClaim(Claims.ClientId)), names), code.GetClaim(Claims.ClientId)),
+                UpstreamIdentity.FromSignIn(signedIn.Principal, ClientProviders.Find(options.Value, code.GetClaim(Claims.ClientId)), names), code.GetClaim(Claims.ClientId),
+                SignInPrincipal.AuthenticatedAt(signedIn.Principal, names)),
             context.RequestAborted).ConfigureAwait(false);
         if (session.IsFailure)
         {

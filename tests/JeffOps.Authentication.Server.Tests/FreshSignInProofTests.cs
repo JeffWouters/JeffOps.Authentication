@@ -97,4 +97,41 @@ public sealed class FreshSignInProofTests
         FreshSignIn.ProviderAuthenticatedInTime(Required, Required, requireAuthTime).ShouldBeTrue();
         FreshSignIn.ProviderAuthenticatedInTime(Required.AddMinutes(-2), Required, requireAuthTime).ShouldBeFalse();
     }
+
+    [Fact]
+    public void The_fresh_marker_round_trips_and_anything_else_is_no_marker()
+    {
+        FreshSignIn.FromState(FreshSignIn.ToState(Required)).ShouldBe(Required);
+        FreshSignIn.FromState(null).ShouldBeNull();
+        FreshSignIn.FromState("").ShouldBeNull();
+        FreshSignIn.FromState("-1").ShouldBeNull();
+        FreshSignIn.FromState("12a").ShouldBeNull();
+        FreshSignIn.FromState("999999999999999").ShouldBeNull();
+    }
+
+    [Fact]
+    public void When_the_user_authenticated_is_never_later_than_the_sign_in()
+    {
+        var signedIn = DateTimeOffset.FromUnixTimeSeconds(2000);
+        SignInPrincipal.AuthenticatedAt(SignIn(), ClaimNames.Default).ShouldBe(signedIn, "without its own value: the sign-in");
+        SignInPrincipal.AuthenticatedAt(SignInPrincipal.WithAuthenticatedAt(SignIn(), Required), ClaimNames.Default).ShouldBe(Required);
+        SignInPrincipal.AuthenticatedAt(SignInPrincipal.WithAuthenticatedAt(SignIn(), signedIn.AddHours(1)), ClaimNames.Default).ShouldBe(signedIn);
+
+        var twice = SignInPrincipal.WithAuthenticatedAt(SignInPrincipal.WithAuthenticatedAt(SignIn(), signedIn), Required);
+        twice.FindAll(SignInPrincipal.AuthenticatedAtClaim).Count().ShouldBe(1);
+        SignInPrincipal.AuthenticatedAt(twice, ClaimNames.Default).ShouldBe(Required);
+    }
+
+    [Fact]
+    public void A_provider_s_authentication_time_counts_and_without_one_only_a_fresh_round_is_now()
+    {
+        var now = DateTimeOffset.FromUnixTimeSeconds(5000);
+        var earlier = DateTimeOffset.FromUnixTimeSeconds(3000);
+
+        SignInPrincipal.ProviderAuthenticatedAt(Required, now, freshRound: false, existing: earlier).ShouldBe(Required, "the provider's own time, even if older");
+        SignInPrincipal.ProviderAuthenticatedAt(now.AddHours(1), now, freshRound: false, existing: null).ShouldBe(now, "never in the future");
+        SignInPrincipal.ProviderAuthenticatedAt(null, now, freshRound: true, existing: earlier).ShouldBe(now);
+        SignInPrincipal.ProviderAuthenticatedAt(null, now, freshRound: false, existing: earlier).ShouldBe(earlier, "no fresher than before");
+        SignInPrincipal.ProviderAuthenticatedAt(null, now, freshRound: false, existing: null).ShouldBe(now, "a first sign-in: nothing older to keep");
+    }
 }

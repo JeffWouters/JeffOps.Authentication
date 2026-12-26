@@ -18,6 +18,7 @@ namespace JeffOps.Authentication.Application.Features.Sessions.StartSession;
 /// <param name="SessionId">The sign-in session (<c>sid</c>) the tokens belong to.</param>
 /// <param name="Upstream">What the client receives of the provider's answer (<see cref="JeffOps.Authentication.Application.Federation.UpstreamIdentity"/>).</param>
 /// <param name="ClientId">The client the session is for: its own session lifetime applies.</param>
+/// <param name="AuthenticatedAt">When the user last actually authenticated (D37), for <c>auth_time</c> and step-up; null: <paramref name="SignedInAt"/>.</param>
 public sealed record StartSessionCommand(
     Guid AccountId,
     AuthenticationStrength Strength,
@@ -26,7 +27,8 @@ public sealed record StartSessionCommand(
     Guid? TenantHint = null,
     string? SessionId = null,
     IReadOnlyList<System.Security.Claims.Claim>? Upstream = null,
-    string? ClientId = null);
+    string? ClientId = null,
+    DateTimeOffset? AuthenticatedAt = null);
 
 public sealed class StartSessionHandler(
     IAccountRepository accounts,
@@ -90,7 +92,7 @@ public sealed class StartSessionHandler(
             return standing.Error;
         }
 
-        var claims = sessions.UserClaims(account, command.Strength, command.SignedInAt, standing.Value);
+        var claims = sessions.UserClaims(account, command.Strength, command.SignedInAt, standing.Value, command.AuthenticatedAt);
         if (command.SessionId is { } sessionId)
         {
             claims.Add(new System.Security.Claims.Claim(names.SessionId, sessionId));

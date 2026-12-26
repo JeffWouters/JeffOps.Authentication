@@ -144,7 +144,9 @@ public static partial class TenantOidcEndpoints
             return BackToLogin(local, "provider_unavailable");
         }
 
-        var state = new PendingSignIn(Random(), Random(), Random(), local, (time.GetUtcNow() + SignInTimeout).ToUnixTimeSeconds());
+        // Whether this is a fresh round is decided here, once, and kept in the protected state (D36).
+        var freshAfter = FreshSignIn.RequiredAfter(local, time.GetUtcNow());
+        var state = new PendingSignIn(Random(), Random(), Random(), local, (time.GetUtcNow() + SignInTimeout).ToUnixTimeSeconds(), freshAfter?.ToUnixTimeSeconds());
         context.Response.Cookies.Append(CookieName(provider), Protector(dataProtection, provider).Protect(JsonSerializer.Serialize(state)), new CookieOptions
         {
             HttpOnly = true,
@@ -174,7 +176,7 @@ public static partial class TenantOidcEndpoints
         }
 
         // The client asked for a fresh sign-in: so does this server, of the provider.
-        if (FreshSignIn.RequiredAfter(local, time.GetUtcNow()) is { } after)
+        if (freshAfter is { } after)
         {
             query["prompt"] = "login";
             query["max_age"] = FreshSignIn.MaxAge(after, time.GetUtcNow()).ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -267,8 +269,13 @@ public static partial class TenantOidcEndpoints
         }
 
         // A fresh sign-in was asked for: the provider's own single sign-on session, from before, doesn't count.
-        var requiredAfter = FreshSignIn.RequiredAfter(pending.ReturnUrl, time.GetUtcNow());
-        if (!FreshSignIn.ProviderAuthenticatedInTime(FreshSignIn.AuthTime(Claim(idToken, "auth_time")), requiredAfter))
+        // The fresh round was decided at the challenge (pending.FreshAfter); the return URL's own time is checked as well. A
+        // tenant's provider must say when it authenticated the user for a fresh round: without auth_time it fails, so no
+        // proof is ever stamped on trust.
+        var freshMarker = pending.FreshAfter is { } marked ? DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(marked, 0, 253402300799)) : (DateTimeOffset?)null;
+        var requiredAfter = new[] { freshMarker, FreshSignIn.RequiredAfter(pending.ReturnUrl, time.GetUtcNow()) }.Max();
+        var providerAuthenticatedAt = FreshSignIn.AuthTime(Claim(idToken, "auth_time"));
+        if (!FreshSignIn.ProviderAuthenticatedInTime(providerAuthenticatedAt, requiredAfter, requireAuthenticationTime: true))
         {
             LogRejected(logger, provider, "authenticated before the fresh sign-in the client asked for");
             return BackToLogin(pending.ReturnUrl, FreshSignIn.ReauthenticationRequired);
@@ -303,9 +310,19 @@ public static partial class TenantOidcEndpoints
         var now = time.GetUtcNow();
         var principal = SignInPrincipal.Create(signedIn.Value.AccountId, signedIn.Value.Strength, now, names, scheme, provider);
 
-        // The answer to a fresh round (asked with prompt=login and max_age, auth_time checked above) proves a fresh sign-in
-        // for the request it returns to, and only that one (D36); any other answer may have come from the provider's session.
-        if (requiredAfter is { } freshAfter)
+        // When the user authenticated: the provider's auth_time, not now (D37); without one, no fresher than the browser's sign-in
+        // to this account.
+        var current = await context.AuthenticateAsync(scheme).ConfigureAwait(false);
+        var existing = current.Succeeded && Guid.TryParse(current.Principal?.FindFirst(names.Subject)?.Value, out var currentAccount)
+            && currentAccount == signedIn.Value.AccountId
+                ? SignInPrincipal.AuthenticatedAt(current.Principal, names)
+                : null;
+        SignInPrincipal.WithAuthenticatedAt(principal, SignInPrincipal.ProviderAuthenticatedAt(providerAuthenticatedAt, now, freshRound: false, existing));
+
+        // The answer to a fresh round the challenge asked for (asked with prompt=login and max_age, auth_time present and checked
+        // above) proves a fresh sign-in for the request it returns to, and only that one (D36); any other answer may have come
+        // from the provider's session.
+        if (freshMarker is { } freshAfter && providerAuthenticatedAt is not null)
         {
             FreshSignIn.Stamp(principal, freshAfter, pending.ReturnUrl);
         }
@@ -667,7 +684,9 @@ public static partial class TenantOidcEndpoints
     private static partial void LogBackchannelLogout(ILogger logger, string provider, int count);
 
     /// <summary>What the browser's cookie holds between the start and the callback.</summary>
-    private sealed record PendingSignIn(string State, string Nonce, string Verifier, string ReturnUrl, long ExpiresAt);
+    // FreshAfter: the time (Unix seconds) the challenge asked the provider to authenticate after, when it asked for a fresh
+    // sign-in (D36): only then does the callback stamp a proof. Null in state written before it existed.
+    private sealed record PendingSignIn(string State, string Nonce, string Verifier, string ReturnUrl, long ExpiresAt, long? FreshAfter = null);
 }
 
 /// <summary>

@@ -81,18 +81,28 @@ public sealed class SessionBuilder(ITenantDirectory tenants, ClaimNames names, I
     }
 
     /// <summary>The claims of an interactive user session.</summary>
-    public List<Claim> UserClaims(Account account, AuthenticationStrength strength, DateTimeOffset signedInAt, TenantStanding standing)
+    public List<Claim> UserClaims(Account account, AuthenticationStrength strength, DateTimeOffset signedInAt, TenantStanding standing) =>
+        UserClaims(account, strength, signedInAt, standing, authenticatedAt: null);
+
+    /// <summary>
+    /// The claims of an interactive user session (D37): <c>auth_time</c> and step-up go by when the user authenticated
+    /// (<paramref name="authenticatedAt"/>, never later than the sign-in; null: the sign-in), the session's lifetime by
+    /// <paramref name="signedInAt"/>, carried as <see cref="SignInPrincipal.SessionSignedInClaim"/>.
+    /// </summary>
+    public List<Claim> UserClaims(Account account, AuthenticationStrength strength, DateTimeOffset signedInAt, TenantStanding standing, DateTimeOffset? authenticatedAt)
     {
         ArgumentNullException.ThrowIfNull(account);
         ArgumentNullException.ThrowIfNull(strength);
         ArgumentNullException.ThrowIfNull(standing);
 
+        var authenticated = authenticatedAt is { } at && at < signedInAt ? at : signedInAt;
         var claims = new List<Claim>
         {
             new(names.Subject, account.Id.ToString()),
             new(names.Email, account.Email),
             new(EmailVerifiedClaim.Type, EmailVerifiedClaim.Value(account.EmailVerified), System.Security.Claims.ClaimValueTypes.Boolean),
-            new(names.AuthenticationTime, signedInAt.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64),
+            new(names.AuthenticationTime, authenticated.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64),
+            new(SignInPrincipal.SessionSignedInClaim, signedInAt.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture), ClaimValueTypes.Integer64),
         };
 
         if (!string.IsNullOrEmpty(account.DisplayName))
@@ -103,7 +113,7 @@ public sealed class SessionBuilder(ITenantDirectory tenants, ClaimNames names, I
         claims.AddRange(strength.Methods.Select(method => new Claim(names.AuthenticationMethods, method)));
 
         // Step-up only while the multi-factor sign-in is recent (MfaOptions.StepUpMaxAge): a refresh later drops it.
-        if (Mfa.SatisfiesStepUp(strength, signedInAt, time.GetUtcNow()))
+        if (Mfa.SatisfiesStepUp(strength, authenticated, time.GetUtcNow()))
         {
             claims.Add(new Claim(names.StepUp, names.StepUpSatisfied));
         }

@@ -17,6 +17,22 @@ public static class FreshSignIn
     /// <summary>The return URL parameter holding the time (Unix seconds) the sign-in must follow.</summary>
     public const string Parameter = "jeffops_signed_in_after";
 
+    /// <summary>
+    /// The key under which a challenge that asked the provider for a fresh sign-in keeps the required time (Unix seconds) in
+    /// its protected sign-in state (D36). The decision is made once, at the challenge: a callback stamps a proof only for a
+    /// state that carries it, whatever its return URL says by the time it comes back.
+    /// </summary>
+    public const string StateKey = "jeffops_fresh_after";
+
+    /// <summary>A <see cref="StateKey"/> value as a time; null when absent or not a number.</summary>
+    public static DateTimeOffset? FromState(string? value) =>
+        long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var seconds) && seconds <= 253402300799
+            ? DateTimeOffset.FromUnixTimeSeconds(seconds)
+            : null;
+
+    /// <summary>A required time as a <see cref="StateKey"/> value.</summary>
+    public static string ToState(DateTimeOffset requiredAfter) => requiredAfter.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture);
+
     /// <summary>The error a provider's stale authentication gets.</summary>
     public const string ReauthenticationRequired = "reauthentication_required";
 
