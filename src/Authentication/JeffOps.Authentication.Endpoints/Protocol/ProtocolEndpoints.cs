@@ -65,8 +65,14 @@ internal static class ProtocolEndpoints
         // Coming back from a sign-in that prompt=login or max_age asked for: it must have happened after that time. The URL's
         // time only ever asks for more; this request's own cookie, which the browser can't forge, also settles prompt=login
         // and max_age (a pushed request keeps them, so they can't be dropped from the URL).
+        // The sign-in's own time isn't enough (D36): any sign-in at this server sets it, also one a provider answered from its
+        // single sign-on session without the user. Only a sign-in made fresh for this very request (FreshSignIn.Proves: the
+        // answer to a fresh round, or a local sign-in, for this URL) counts.
+        var requestUrl = context.Request.PathBase + context.Request.Path + context.Request.QueryString;
+        bool FreshFor(DateTimeOffset required) =>
+            signedInAt >= required && FreshSignIn.Proves(signedIn.Principal, required, requestUrl);
         var freshAfter = FreshSignIn.Parse(Single(context, FreshSignIn.Parameter), now);
-        var reauthenticated = FreshSignInCookie.Read(context) is { } resumed && signedInAt >= resumed;
+        var reauthenticated = FreshSignInCookie.Read(context) is { } resumed && FreshFor(resumed);
 
         // Authentication contexts (acr_values) the provider hasn't reported for this sign-in: sign in again, asking the provider
         // for them, once. Back from that sign-in (the parameter is in the URL), the client gets what the provider gave.
@@ -81,7 +87,7 @@ internal static class ProtocolEndpoints
         var mustSignInAgain = !signedIn.Succeeded
             || (!reauthenticated && request.HasPromptValue(PromptValues.Login))
             || (!reauthenticated && request.MaxAge is { } maxAge && signedInAt is { } at && now - at > TimeSpan.FromSeconds(maxAge))
-            || (freshAfter is { } after && (signedInAt is not { } since || since < after))
+            || (freshAfter is { } after && !FreshFor(after))
             || !ClientProviders.Allows(client, provider);
         var mustSignIn = mustSignInAgain || contextsMissing;
 
@@ -374,8 +380,11 @@ internal static class ProtocolEndpoints
 
         // A device code is the classic phishing lure: a sign-in from before the code was asked for doesn't approve it. The user
         // signs in again (providers are asked to authenticate again, as for max_age=0) and comes back to this code's confirmation.
+        // As at the authorize endpoint (D36), the sign-in's own time isn't enough: it must have been made fresh (a fresh round's
+        // answer or a local sign-in), at or after the request. The confirmation is a form post, so it isn't bound to a URL.
         if (code.GetCreationDate() is { } requested
-            && (SignInPrincipal.SignedInAt(signedIn.Principal, names) is not { } signedInAt || signedInAt < requested - FreshSignIn.ClockSkew))
+            && (SignInPrincipal.SignedInAt(signedIn.Principal, names) is not { } signedInAt || signedInAt < requested - FreshSignIn.ClockSkew
+                || FreshSignIn.ProvedAt(signedIn.Principal) is not { } proved || proved < requested - FreshSignIn.ClockSkew))
         {
             var after = requested.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
             return Results.Challenge(

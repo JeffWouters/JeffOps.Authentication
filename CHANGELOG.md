@@ -5,6 +5,25 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 
 ## [Unreleased]
 
+The next release is 0.3.0-alpha (`VersionPrefix` in `src/Directory.Build.props`; CI still takes the version from the tag).
+
+### Security
+
+- **A fresh sign-in must be made for the request it answers** (D36). `prompt=login`, `max_age` beyond the sign-in's age and
+  `jeffops_signed_in_after` were satisfied by any sign-in at this server after the required time, also a federation
+  callback the provider answered from its single sign-on session without the user (for example a plain
+  `signin/{provider}?returnUrl=/` started just before coming back to a crafted authorize URL). The sign-in cookie now
+  carries a proof (`FreshSignIn.ProofClaim`, `jeffops:fresh`: the time met and a SHA-256 of the return URL), added only by
+  a federation, tenant OIDC or SAML callback that answers a fresh round and passed the `auth_time` / `AuthnInstant` check,
+  and by every local password or passkey sign-in. The authorize endpoint accepts a fresh sign-in only with a proof for that
+  very URL, at or after the required time; the device confirmation needs a proof at or after the code's creation.
+  **Behaviour change for hosts with their own login UI:** a sign-in made with `SignInPrincipal.Create` alone no longer
+  answers `prompt=login`; call `FreshSignIn.Stamp(principal, now, returnUrl)` for an interactive sign-in. Not covered:
+  `max_age` within the sign-in's age and step-up (`Mfa:StepUpMaxAge`) still go by the sign-in's own time.
+- **`RequireAuthTime` per provider** (Entra and OIDC providers, default off): a fresh round whose ID token has no
+  `auth_time` is refused (`reauthentication_required`) instead of trusting the provider to have honoured `prompt=login`.
+  Turn it on only for a provider that sends `auth_time` (Entra: the optional ID token claim).
+
 ### Performance
 
 - **One Key Vault call per refresh, none per authorize** (PERF-AUTHN-2). While another provider (Key Vault) signs and

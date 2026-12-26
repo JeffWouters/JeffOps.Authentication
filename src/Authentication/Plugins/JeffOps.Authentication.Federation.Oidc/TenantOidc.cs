@@ -267,7 +267,8 @@ public static partial class TenantOidcEndpoints
         }
 
         // A fresh sign-in was asked for: the provider's own single sign-on session, from before, doesn't count.
-        if (!FreshSignIn.ProviderAuthenticatedInTime(FreshSignIn.AuthTime(Claim(idToken, "auth_time")), FreshSignIn.RequiredAfter(pending.ReturnUrl, time.GetUtcNow())))
+        var requiredAfter = FreshSignIn.RequiredAfter(pending.ReturnUrl, time.GetUtcNow());
+        if (!FreshSignIn.ProviderAuthenticatedInTime(FreshSignIn.AuthTime(Claim(idToken, "auth_time")), requiredAfter))
         {
             LogRejected(logger, provider, "authenticated before the fresh sign-in the client asked for");
             return BackToLogin(pending.ReturnUrl, FreshSignIn.ReauthenticationRequired);
@@ -301,6 +302,14 @@ public static partial class TenantOidcEndpoints
         var scheme = tokenServer.Value.SignInScheme;
         var now = time.GetUtcNow();
         var principal = SignInPrincipal.Create(signedIn.Value.AccountId, signedIn.Value.Strength, now, names, scheme, provider);
+
+        // The answer to a fresh round (asked with prompt=login and max_age, auth_time checked above) proves a fresh sign-in
+        // for the request it returns to, and only that one (D36); any other answer may have come from the provider's session.
+        if (requiredAfter is { } freshAfter)
+        {
+            FreshSignIn.Stamp(principal, freshAfter, pending.ReturnUrl);
+        }
+
         var session = (System.Security.Claims.ClaimsIdentity)principal.Identity!;
         session.AddClaim(new System.Security.Claims.Claim(ProviderClaim, provider));
         session.AddClaim(new System.Security.Claims.Claim(IdTokenClaim, rawIdToken));

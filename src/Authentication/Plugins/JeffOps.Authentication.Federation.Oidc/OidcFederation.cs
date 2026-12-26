@@ -44,6 +44,12 @@ public sealed class OidcProviderOptions
     /// it (<see cref="ExternalProviderInfo.IdentityTokenClaims"/>). Default: none.
     /// </summary>
     public IList<string> IdentityTokenClaims { get; } = [];
+
+    /// <summary>
+    /// Refuse a fresh sign-in (<c>prompt=login</c>, <c>max_age</c>) whose ID token has no <c>auth_time</c>
+    /// (<see cref="ExternalProviderInfo.RequireAuthTime"/>). Off by default; turn it on for a provider that sends <c>auth_time</c>.
+    /// </summary>
+    public bool RequireAuthTime { get; set; }
 }
 
 /// <summary>Registers upstream OpenID Connect providers and the OpenIddict client they share.</summary>
@@ -98,7 +104,7 @@ public static class OidcFederationExtensions
 
         builder.AddOpenIddictClient().AddRegistration(registration);
         builder.Services.AddSingleton<IExternalIdentityMapper>(provider => new OidcIdentityMapper(
-            new ExternalProviderInfo(name, options.DisplayName ?? name) { SessionCheckInterval = options.SessionCheckInterval, IdentityTokenClaims = [.. options.IdentityTokenClaims] },
+            new ExternalProviderInfo(name, options.DisplayName ?? name) { SessionCheckInterval = options.SessionCheckInterval, IdentityTokenClaims = [.. options.IdentityTokenClaims], RequireAuthTime = options.RequireAuthTime },
             provider.GetRequiredService<IOptions<FederationOptions>>()));
         return builder;
     }

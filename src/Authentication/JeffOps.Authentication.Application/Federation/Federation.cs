@@ -42,6 +42,15 @@ public sealed record ExternalProviderInfo(string Name, string DisplayName)
     /// only gives at sign-in (from its userinfo endpoint) aren't listed: a refresh would lose them.
     /// </summary>
     public IReadOnlyCollection<string> IdentityTokenClaims { get; init; } = [];
+
+    /// <summary>
+    /// Whether a fresh sign-in through this provider (<c>prompt=login</c>, <c>max_age</c>) needs the provider to say when it
+    /// authenticated the user (<c>auth_time</c>): with it on, an answer without one is refused (<c>reauthentication_required</c>);
+    /// off (the default), the provider is trusted to have honoured <c>prompt=login</c>. Turn it on only once the provider
+    /// sends <c>auth_time</c> (for Entra: the optional ID token claim <c>auth_time</c> on the app registration), or every
+    /// fresh sign-in through it fails.
+    /// </summary>
+    public bool RequireAuthTime { get; init; }
 }
 
 /// <summary>

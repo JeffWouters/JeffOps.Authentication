@@ -388,6 +388,13 @@ internal sealed class HeaderSignIn(IOptionsMonitor<AuthenticationSchemeOptions> 
             DateTimeOffset.FromUnixTimeSeconds(long.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture)),
             ClaimNames.Default,
             Scheme.Name);
+
+        // The header stands for the user signing in at the login UI just then, for this request: a local sign-in, which proves
+        // a fresh one (D36), made at its own time.
+        Application.Federation.FreshSignIn.Stamp(
+            principal,
+            DateTimeOffset.FromUnixTimeSeconds(long.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture)),
+            Request.PathBase + Request.Path + Request.QueryString);
         return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(principal, Scheme.Name)));
     }
 

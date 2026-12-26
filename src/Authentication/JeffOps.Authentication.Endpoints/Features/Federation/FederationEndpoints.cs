@@ -229,8 +229,11 @@ internal static partial class FederationEndpoints
             return Failed("provider_unknown");
         }
 
-        // A fresh sign-in was asked for: the provider's own single sign-on session, from before, doesn't count.
-        if (!FreshSignIn.ProviderAuthenticatedInTime(FreshSignIn.AuthTime(principal.GetClaim(Claims.AuthenticationTime)), FreshSignIn.RequiredAfter(returnUrl, time.GetUtcNow())))
+        // A fresh sign-in was asked for: the provider's own single sign-on session, from before, doesn't count. A provider that
+        // must say when it authenticated the user (RequireAuthTime) and doesn't fails the round too.
+        var requiredAfter = FreshSignIn.RequiredAfter(returnUrl, time.GetUtcNow());
+        var providerInfo = mapper.Providers.First(known => string.Equals(known.Name, provider, StringComparison.Ordinal));
+        if (!FreshSignIn.ProviderAuthenticatedInTime(FreshSignIn.AuthTime(principal.GetClaim(Claims.AuthenticationTime)), requiredAfter, providerInfo.RequireAuthTime))
         {
             return Failed(FreshSignIn.ReauthenticationRequired);
         }
@@ -279,9 +282,17 @@ internal static partial class FederationEndpoints
         var now = time.GetUtcNow();
         var signIn = SignInPrincipal.Create(signedIn.Value.AccountId, signedIn.Value.Strength, silentlySignedInAt ?? now, names, signInScheme, provider, upstream);
 
+        // Only the answer to a fresh round, which the provider was asked to make interactive (prompt=login, max_age) and whose
+        // auth_time passed above, proves a fresh sign-in, and only for the request it returns to (D36). Any other callback, one
+        // the provider may have answered from its single sign-on session, signs the browser in but proves nothing.
+        if (!silent && requiredAfter is { } freshAfter)
+        {
+            FreshSignIn.Stamp(signIn, freshAfter, returnUrl);
+        }
+
         // A provider whose sessions are checked again: keep its refresh token with the session. Without one the session couldn't
         // be checked, so the sign-in doesn't count (grant this server offline_access at the provider).
-        if (mapper.Providers.First(known => string.Equals(known.Name, provider, StringComparison.Ordinal)).SessionCheckInterval is not null)
+        if (providerInfo.SessionCheckInterval is not null)
         {
             if (result.Properties?.GetTokenValue(OpenIddictClientAspNetCoreConstants.Tokens.RefreshToken) is not { Length: > 0 } refreshToken)
             {

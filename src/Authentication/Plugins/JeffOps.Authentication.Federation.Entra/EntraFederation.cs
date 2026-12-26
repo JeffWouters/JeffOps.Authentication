@@ -43,6 +43,13 @@ public sealed class EntraOptions
     /// session ends. Null (the default): never.
     /// </summary>
     public TimeSpan? SessionCheckInterval { get; set; }
+
+    /// <summary>
+    /// Refuse a fresh sign-in (<c>prompt=login</c>, <c>max_age</c>) whose ID token has no <c>auth_time</c>
+    /// (<see cref="ExternalProviderInfo.RequireAuthTime"/>). Off by default: Entra sends <c>auth_time</c> only when the app
+    /// registration lists it as an optional ID token claim; add that claim first, then turn this on.
+    /// </summary>
+    public bool RequireAuthTime { get; set; }
 }
 
 /// <summary>Registers Microsoft Entra ID as an external identity provider.</summary>
@@ -96,7 +103,7 @@ public static class EntraFederationExtensions
 
         builder.Services.AddSingleton<IExternalIdentityMapper>(provider => new EntraIdentityMapper(
             // Entra's ID tokens, refreshed ones too, carry the roles, groups and account type it is configured to emit.
-            new ExternalProviderInfo(name, options.DisplayName) { SessionCheckInterval = options.SessionCheckInterval, IdentityTokenClaims = ["wids", "groups", "roles", "acct"] },
+            new ExternalProviderInfo(name, options.DisplayName) { SessionCheckInterval = options.SessionCheckInterval, IdentityTokenClaims = ["wids", "groups", "roles", "acct"], RequireAuthTime = options.RequireAuthTime },
             provider.GetRequiredService<IOptions<FederationOptions>>()));
         return builder;
     }

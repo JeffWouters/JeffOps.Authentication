@@ -143,7 +143,7 @@ public static class LocalAccountEndpointRouteBuilderExtensions
         switch (result.Value.Status)
         {
             case LocalSignInStatus.SignedIn:
-                await SignInAsync(context, result.Value).ConfigureAwait(false);
+                await SignInAsync(context, result.Value, returnUrl).ConfigureAwait(false);
                 return Results.Redirect(returnUrl);
             case LocalSignInStatus.SecondFactorRequired:
                 var settings = context.RequestServices.GetRequiredService<IOptions<LocalAccountOptions>>().Value;
@@ -195,7 +195,7 @@ public static class LocalAccountEndpointRouteBuilderExtensions
         if (result.IsSuccess && result.Value.Status == LocalSignInStatus.SignedIn)
         {
             context.Response.Cookies.Delete(CookieName(context, SecondFactorCookie), CookieOptions(context, DateTimeOffset.UnixEpoch));
-            await SignInAsync(context, result.Value).ConfigureAwait(false);
+            await SignInAsync(context, result.Value, returnUrl).ConfigureAwait(false);
             return Results.Redirect(returnUrl);
         }
 
@@ -349,7 +349,7 @@ public static class LocalAccountEndpointRouteBuilderExtensions
             return Problem(StatusCodes.Status401Unauthorized, LocalAccountErrors.InvalidCredentials, "The passkey sign-in didn't work.");
         }
 
-        await SignInAsync(context, result.Value).ConfigureAwait(false);
+        await SignInAsync(context, result.Value, LocalOrRoot(request.ReturnUrl)).ConfigureAwait(false);
         return TypedResults.Ok(new { redirect = LocalOrRoot(request.ReturnUrl) });
     }
 
@@ -420,12 +420,16 @@ public static class LocalAccountEndpointRouteBuilderExtensions
             silent: false);
     }
 
-    private static async Task SignInAsync(HttpContext context, LocalSignInResult result)
+    private static async Task SignInAsync(HttpContext context, LocalSignInResult result, string returnUrl)
     {
         var options = context.RequestServices.GetRequiredService<IOptions<TokenServerOptions>>().Value;
         var names = context.RequestServices.GetService<ClaimNames>() ?? ClaimNames.Default;
         var now = context.RequestServices.GetRequiredService<TimeProvider>().GetUtcNow();
         var principal = SignInPrincipal.Create(result.AccountId!.Value, new AuthenticationStrength(result.Methods ?? []), now, names, options.SignInScheme, ClientProviders.Local);
+
+        // A password or passkey sign-in is the user's own doing: it proves a fresh sign-in, made now, for the request it
+        // returns to (D36).
+        FreshSignIn.Stamp(principal, now, returnUrl);
         await context.SignInAsync(options.SignInScheme, principal).ConfigureAwait(false);
     }
 

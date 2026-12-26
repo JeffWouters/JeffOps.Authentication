@@ -226,7 +226,8 @@ public static partial class SamlEndpoints
         var authenticatedAt = assertion.Statements.OfType<Saml2AuthenticationStatement>().FirstOrDefault()?.AuthenticationInstant is { } instant
             ? new DateTimeOffset(DateTime.SpecifyKind(instant, DateTimeKind.Utc))
             : (DateTimeOffset?)null;
-        if (!Application.Federation.FreshSignIn.ProviderAuthenticatedInTime(authenticatedAt, Application.Federation.FreshSignIn.RequiredAfter(returnUrl, saml.Time.GetUtcNow())))
+        var requiredAfter = Application.Federation.FreshSignIn.RequiredAfter(returnUrl, saml.Time.GetUtcNow());
+        if (!Application.Federation.FreshSignIn.ProviderAuthenticatedInTime(authenticatedAt, requiredAfter))
         {
             LogRejected(logger, provider, "authenticated before the fresh sign-in the client asked for");
             return BackToLogin(returnUrl, Application.Federation.FreshSignIn.ReauthenticationRequired);
@@ -257,6 +258,14 @@ public static partial class SamlEndpoints
         var scheme = saml.TokenServer.Value.SignInScheme;
         // Remember where the session came from, so signing out here can sign out at the provider too (single logout).
         var principal = SignInPrincipal.Create(signedIn.Value.AccountId, signedIn.Value.Strength, saml.Time.GetUtcNow(), names, scheme, provider);
+
+        // The answer to a fresh round (ForceAuthn, AuthnInstant checked above) proves a fresh sign-in for the request it returns
+        // to, and only that one (D36); any other answer may have come from the provider's session.
+        if (requiredAfter is { } freshAfter)
+        {
+            Application.Federation.FreshSignIn.Stamp(principal, freshAfter, returnUrl);
+        }
+
         var session = (ClaimsIdentity)principal.Identity!;
         session.AddClaim(new Claim(SamlSignOut.ProviderClaim, provider));
         session.AddClaim(new Claim(SamlSignOut.NameIdClaim, assertion.Subject.NameId.Value));
