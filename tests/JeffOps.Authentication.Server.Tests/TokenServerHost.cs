@@ -294,7 +294,8 @@ internal sealed class TokenServerHost : IAsyncDisposable
         });
     }
 
-    public async Task<(Uri Location, string Verifier)> AuthorizeAsync(Guid? accountId, bool multiFactor = true, string scope = "openid api", string? tenantHint = null, string? extra = null)
+    public async Task<(Uri Location, string Verifier)> AuthorizeAsync(
+        Guid? accountId, bool multiFactor = true, string scope = "openid api", string? tenantHint = null, string? extra = null, string? signInHeader = null)
     {
         var verifier = Base64Url(RandomNumberGenerator.GetBytes(32));
         var challenge = Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
@@ -303,7 +304,11 @@ internal sealed class TokenServerHost : IAsyncDisposable
             (tenantHint is null ? "" : $"&tenant_hint={tenantHint}") + (extra ?? "");
 
         using var request = new HttpRequestMessage(HttpMethod.Get, query);
-        if (accountId is { } id)
+        if (signInHeader is not null)
+        {
+            request.Headers.Add(HeaderSignIn.Header, signInHeader);
+        }
+        else if (accountId is { } id)
         {
             request.Headers.Add(HeaderSignIn.Header, $"{id}|{(multiFactor ? "pwd,mfa" : "pwd")}|{Time.GetUtcNow().ToUnixTimeSeconds()}");
         }
@@ -368,7 +373,10 @@ internal sealed record TokenResponse(HttpStatusCode Status, JsonElement Body)
     public IReadOnlyList<string> Claims(string type) => [.. Access.Claims.Where(claim => claim.Type == type).Select(claim => claim.Value)];
 }
 
-/// <summary>Stands in for the login UI: "account|methods|authTime" in a header signs the user in.</summary>
+/// <summary>
+/// Stands in for the login UI: "account|methods|authTime" in a header signs the user in. "account|methods|authTime|unknown"
+/// stands for a provider sign-in whose authentication time nobody knows (D37): no proof, authenticated at unknown.
+/// </summary>
 internal sealed class HeaderSignIn(IOptionsMonitor<AuthenticationSchemeOptions> options, ILoggerFactory logger, UrlEncoder encoder)
     : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
 {
@@ -388,6 +396,19 @@ internal sealed class HeaderSignIn(IOptionsMonitor<AuthenticationSchemeOptions> 
             DateTimeOffset.FromUnixTimeSeconds(long.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture)),
             ClaimNames.Default,
             Scheme.Name);
+
+        if (parts.Length > 3 && parts[3] == SignInPrincipal.UnknownAuthenticationTime)
+        {
+            SignInPrincipal.WithAuthenticatedAt(principal, null);
+            return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(principal, Scheme.Name)));
+        }
+
+        // The header stands for the user signing in at the login UI just then, for this request: a local sign-in, which proves
+        // a fresh one (D36), made at its own time.
+        Application.Federation.FreshSignIn.Stamp(
+            principal,
+            DateTimeOffset.FromUnixTimeSeconds(long.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture)),
+            Request.PathBase + Request.Path + Request.QueryString);
         return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(principal, Scheme.Name)));
     }
 

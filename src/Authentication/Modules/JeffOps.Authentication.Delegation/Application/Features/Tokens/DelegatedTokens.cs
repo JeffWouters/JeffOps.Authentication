@@ -441,6 +441,12 @@ public sealed class MintTenantSwitchTokenHandler(
             claims.Add(new Claim(names.AuthenticationTime, authTime.Value, ClaimValueTypes.Integer64));
         }
 
+        // When the user authenticated (D37), so a step-up age check on the switched token measures what the actor's did.
+        if (actor.FindFirst(names.AuthenticatedAt) is { } authenticatedAt)
+        {
+            claims.Add(new Claim(names.AuthenticatedAt, authenticatedAt.Value, ClaimValueTypes.Integer64));
+        }
+
         ActorTokens.CopyAuthentication(actor, claims, names);
         sessions.AddTenantClaims(claims, standing.Value);
         claims.RemoveAll(claim => claim.Type == names.Level);

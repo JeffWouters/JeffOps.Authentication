@@ -60,13 +60,23 @@ internal static class ProtocolEndpoints
 
         var signedIn = await context.AuthenticateAsync(signInScheme).ConfigureAwait(false);
         var signedInAt = SignInPrincipal.SignedInAt(signedIn.Principal, names);
+
+        // When the user last actually authenticated (D37), which a provider's single sign-on answer doesn't renew: max_age, the
+        // tokens' auth_time and step-up go by it; the session's lifetime and revocation by the sign-in.
+        var authenticatedAt = SignInPrincipal.AuthenticatedAt(signedIn.Principal, names);
         var now = time.GetUtcNow();
 
         // Coming back from a sign-in that prompt=login or max_age asked for: it must have happened after that time. The URL's
         // time only ever asks for more; this request's own cookie, which the browser can't forge, also settles prompt=login
         // and max_age (a pushed request keeps them, so they can't be dropped from the URL).
+        // The sign-in's own time isn't enough (D36): any sign-in at this server sets it, also one a provider answered from its
+        // single sign-on session without the user. Only a sign-in made fresh for this very request (FreshSignIn.Proves: the
+        // answer to a fresh round, or a local sign-in, for this URL) counts.
+        var requestUrl = context.Request.PathBase + context.Request.Path + context.Request.QueryString;
+        bool FreshFor(DateTimeOffset required) =>
+            signedInAt >= required && FreshSignIn.Proves(signedIn.Principal, required, requestUrl);
         var freshAfter = FreshSignIn.Parse(Single(context, FreshSignIn.Parameter), now);
-        var reauthenticated = FreshSignInCookie.Read(context) is { } resumed && signedInAt >= resumed;
+        var reauthenticated = FreshSignInCookie.Read(context) is { } resumed && FreshFor(resumed);
 
         // Authentication contexts (acr_values) the provider hasn't reported for this sign-in: sign in again, asking the provider
         // for them, once. Back from that sign-in (the parameter is in the URL), the client gets what the provider gave.
@@ -80,8 +90,9 @@ internal static class ProtocolEndpoints
         var provider = SignInPrincipal.ProviderOf(signedIn.Principal);
         var mustSignInAgain = !signedIn.Succeeded
             || (!reauthenticated && request.HasPromptValue(PromptValues.Login))
-            || (!reauthenticated && request.MaxAge is { } maxAge && signedInAt is { } at && now - at > TimeSpan.FromSeconds(maxAge))
-            || (freshAfter is { } after && (signedInAt is not { } since || since < after))
+            // An unknown authentication time (D37) never meets max_age: sign in again (prompt=none: login_required).
+            || (!reauthenticated && request.MaxAge is { } maxAge && (authenticatedAt is not { } at || now - at > TimeSpan.FromSeconds(maxAge)))
+            || (freshAfter is { } after && !FreshFor(after))
             || !ClientProviders.Allows(client, provider);
         var mustSignIn = mustSignInAgain || contextsMissing;
 
@@ -192,7 +203,8 @@ internal static class ProtocolEndpoints
         var strength = new AuthenticationStrength(signedIn.Principal.FindAll(names.AuthenticationMethods).Select(claim => claim.Value));
         var result = await startSession.HandleAsync(
             new StartSessionCommand(accountId, strength, signedInAt ?? now, request.GetScopes(), TenantHintOf(request), SignInPrincipal.SessionId(signedIn.Principal, names),
-                UpstreamIdentity.FromSignIn(signedIn.Principal, client, names), request.ClientId),
+                UpstreamIdentity.FromSignIn(signedIn.Principal, client, names), request.ClientId, authenticatedAt,
+                SignInPrincipal.AuthenticationTimeUnknown(signedIn.Principal)),
             context.RequestAborted).ConfigureAwait(false);
 
         if (result.IsFailure && result.Error.Code is GrantErrors.SessionRevoked or GrantErrors.SessionExpired)
@@ -374,8 +386,11 @@ internal static class ProtocolEndpoints
 
         // A device code is the classic phishing lure: a sign-in from before the code was asked for doesn't approve it. The user
         // signs in again (providers are asked to authenticate again, as for max_age=0) and comes back to this code's confirmation.
+        // As at the authorize endpoint (D36), the sign-in's own time isn't enough: it must have been made fresh (a fresh round's
+        // answer or a local sign-in), at or after the request. The confirmation is a form post, so it isn't bound to a URL.
         if (code.GetCreationDate() is { } requested
-            && (SignInPrincipal.SignedInAt(signedIn.Principal, names) is not { } signedInAt || signedInAt < requested - FreshSignIn.ClockSkew))
+            && (SignInPrincipal.SignedInAt(signedIn.Principal, names) is not { } signedInAt || signedInAt < requested - FreshSignIn.ClockSkew
+                || FreshSignIn.ProvedAt(signedIn.Principal) is not { } proved || proved < requested - FreshSignIn.ClockSkew))
         {
             var after = requested.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
             return Results.Challenge(
@@ -386,7 +401,8 @@ internal static class ProtocolEndpoints
         var strength = new AuthenticationStrength(signedIn.Principal!.FindAll(names.AuthenticationMethods).Select(claim => claim.Value));
         var session = await startSession.HandleAsync(
             new StartSessionCommand(accountId, strength, SignInPrincipal.SignedInAt(signedIn.Principal, names) ?? time.GetUtcNow(), code.GetScopes(), null, SignInPrincipal.SessionId(signedIn.Principal, names),
-                UpstreamIdentity.FromSignIn(signedIn.Principal, ClientProviders.Find(options.Value, code.GetClaim(Claims.ClientId)), names), code.GetClaim(Claims.ClientId)),
+                UpstreamIdentity.FromSignIn(signedIn.Principal, ClientProviders.Find(options.Value, code.GetClaim(Claims.ClientId)), names), code.GetClaim(Claims.ClientId),
+                SignInPrincipal.AuthenticatedAt(signedIn.Principal, names), SignInPrincipal.AuthenticationTimeUnknown(signedIn.Principal)),
             context.RequestAborted).ConfigureAwait(false);
         if (session.IsFailure)
         {

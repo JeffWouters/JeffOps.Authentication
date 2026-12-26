@@ -5,6 +5,47 @@ project uses [Semantic Versioning](https://semver.org/) from 1.0 on.
 
 ## [Unreleased]
 
+The next release is 0.3.0-alpha (`VersionPrefix` in `src/Directory.Build.props`; CI still takes the version from the tag).
+
+### Security
+
+- **A fresh sign-in must be made for the request it answers** (D36). `prompt=login`, `max_age` beyond the sign-in's age and
+  `jeffops_signed_in_after` were satisfied by any sign-in at this server after the required time, also a federation
+  callback the provider answered from its single sign-on session without the user (for example a plain
+  `signin/{provider}?returnUrl=/` started just before coming back to a crafted authorize URL). The sign-in cookie now
+  carries a proof (`FreshSignIn.ProofClaim`, `jeffops:fresh`: the time met and a SHA-256 of the return URL), added only by
+  a federation, tenant OIDC or SAML callback that answers a fresh round and passed the `auth_time` / `AuthnInstant` check,
+  and by every local password or passkey sign-in. The authorize endpoint accepts a fresh sign-in only with a proof for that
+  very URL, at or after the required time; the device confirmation needs a proof at or after the code's creation.
+  **Behaviour change for hosts with their own login UI:** a sign-in made with `SignInPrincipal.Create` alone no longer
+  answers `prompt=login`; call `FreshSignIn.Stamp(principal, now, returnUrl)` for an interactive sign-in. Whether a round
+  is fresh is decided once, at the challenge, and kept in its protected state (`FreshSignIn.StateKey` in the OpenIddict
+  client's properties, the tenant OIDC pending record, the SAML RelayState): a callback stamps a proof only for a state
+  that carries it, so a return URL whose required time lies a few seconds ahead (no `prompt=login` sent) never gets one.
+  **Behaviour change:** tenant OIDC and SAML providers now fail a fresh round (`reauthentication_required`) whose answer has
+  no `auth_time` / `AuthnInstant`, and never stamp without one.
+- **Step-up and `max_age` go by when the user authenticated; tokens say so in `jeffops:authenticated_at`** (D37). A
+  federation callback signed the browser in "now", and step-up and `max_age` followed, so a round the provider answered
+  from its session renewed `step_up`. The sign-in cookie now carries `SignInPrincipal.AuthenticatedAtClaim`
+  (`jeffops:authenticated_at`): the provider's `auth_time` / `AuthnInstant` for a provider sign-in, now for a local one
+  and for a fresh round whose provider doesn't say; otherwise no fresher than the browser's earlier sign-in to the same
+  account through the same provider and login, adding no factor (else unknown). The `step_up` claim and the authorize
+  endpoint's `max_age` check use it; `AccessContextReader.IsSteppedUp(…, maxAge, now)` measures its age from it (missing:
+  never recent), and tenant-switch tokens copy it. A provider's sign-in cookie from before counts as unknown. Issued ID and access tokens carry it
+  as a new NumericDate claim `jeffops:authenticated_at`; `auth_time` is unchanged (this server's sign-in, which the
+  session's lifetime and revocation count from, and which the kit hands to products). Fail closed: a provider with
+  `RequireAuthTime` is refused for any answer without `auth_time`, fresh or not; with no time to go by at all, tokens
+  carry no `jeffops:authenticated_at` and no `step_up`, and any `max_age` is unmet (sign in again; `prompt=none`:
+  `login_required`). A refresh token without the claim (unknown, or issued before) refreshes without `step_up`.
+  **Relying parties** that need when the user authenticated read `jeffops:authenticated_at` and treat its absence as
+  stale. `StartSessionCommand` has new optional `AuthenticatedAt` and `AuthenticationTimeUnknown`;
+  `SessionBuilder.UserClaims` a new overload.
+- **`RequireAuthTime` per provider** (Entra and OIDC providers, default off): a fresh round whose ID token has no
+  `auth_time` is refused (`reauthentication_required`) instead of trusting the provider to have honoured `prompt=login`.
+  Turn it on only for a provider that sends `auth_time` (Entra: the optional ID token claim). With it on, any answer
+  without `auth_time` is refused, fresh round or not (D37). Turning it off again for such a provider reopens the
+  fresh-sign-in bypass for answers without `auth_time`.
+
 ### Performance
 
 - **One Key Vault call per refresh, none per authorize** (PERF-AUTHN-2). While another provider (Key Vault) signs and

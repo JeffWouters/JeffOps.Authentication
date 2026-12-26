@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using JeffOps.Authentication.Abstractions.Access;
+using JeffOps.Authentication.Application.Sessions;
 
 namespace JeffOps.Authentication.Server.Tests;
 
@@ -275,6 +276,46 @@ public sealed class AuthorizationCodeTests
         tokens.Claims("amr").ShouldBe(["pwd", "mfa"], ignoreOrder: true);
         tokens.Claims("step_up").ShouldBe(["mfa"]);
         tokens.Access.Audiences.ShouldBe(["api"]);
+    }
+
+    [Fact]
+    public async Task A_sign_in_whose_authentication_time_nobody_knows_gets_no_authenticated_at_no_step_up_and_never_meets_max_age()
+    {
+        // D37, fail closed: a provider answer without a time, not for a fresh round, with no earlier sign-in to go by.
+        await using var server = await TokenServerHost.StartAsync();
+        var account = await server.CreateAccountAsync();
+        var unknown = $"{account.Id}|pwd,mfa|{server.Time.GetUtcNow().ToUnixTimeSeconds()}|{SignInPrincipal.UnknownAuthenticationTime}";
+
+        var (location, verifier) = await server.AuthorizeAsync(null, scope: "openid offline_access api", signInHeader: unknown);
+        location.ToString().ShouldStartWith(TokenServerHost.BffRedirect, customMessage: location.ToString());
+        var tokens = await server.TokenAsync(new()
+        {
+            ["grant_type"] = "authorization_code",
+            ["code"] = TokenServerHost.QueryValue(location, "code")!,
+            ["redirect_uri"] = TokenServerHost.BffRedirect,
+            ["code_verifier"] = verifier,
+            ["client_id"] = TokenServerHost.BffClient,
+            ["client_secret"] = TokenServerHost.BffSecret,
+        });
+        tokens.Status.ShouldBe(HttpStatusCode.OK, tokens.Body.ToString());
+        tokens.Claims(SignInPrincipal.AuthenticatedAtClaim).ShouldBeEmpty("no time is made up");
+        tokens.Claims("step_up").ShouldBeEmpty();
+        tokens.Claims("auth_time").ShouldBe([server.Time.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)], "auth_time stays the sign-in");
+        var idToken = new Microsoft.IdentityModel.JsonWebTokens.JsonWebToken(tokens.IdToken.ShouldNotBeNull());
+        idToken.Claims.ShouldNotContain(claim => claim.Type == SignInPrincipal.AuthenticatedAtClaim);
+
+        // A refresh keeps it that way, and the session still counts from its sign-in.
+        var refreshed = await server.RefreshAsync(tokens.RefreshToken.ShouldNotBeNull());
+        refreshed.Status.ShouldBe(HttpStatusCode.OK, refreshed.Body.ToString());
+        refreshed.Claims(SignInPrincipal.AuthenticatedAtClaim).ShouldBeEmpty();
+        refreshed.Claims("step_up").ShouldBeEmpty();
+        refreshed.Claims("auth_time").ShouldBe(tokens.Claims("auth_time"));
+
+        // max_age, however long, is never met: sign in again; silently, login_required.
+        var (again, _) = await server.AuthorizeAsync(null, extra: "&max_age=86400", signInHeader: unknown);
+        again.OriginalString.ShouldNotStartWith(TokenServerHost.BffRedirect);
+        var (silent, _) = await server.AuthorizeAsync(null, extra: "&max_age=86400&prompt=none", signInHeader: unknown);
+        TokenServerHost.QueryValue(silent, "error").ShouldBe("login_required");
     }
 
     [Fact]

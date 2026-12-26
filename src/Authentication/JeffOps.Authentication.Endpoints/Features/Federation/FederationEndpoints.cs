@@ -114,6 +114,9 @@ internal static partial class FederationEndpoints
         {
             properties.Parameters[Parameters.Prompt] = PromptValues.Login;
             properties.Parameters[Parameters.MaxAge] = FreshSignIn.MaxAge(after, now);
+
+            // Decided here, once, and kept in the protected state: only this marker lets the callback stamp a proof (D36).
+            properties.Items[FreshSignIn.StateKey] = FreshSignIn.ToState(after);
         }
         else if (SilentSignIn.RequestedIn(LocalOrRoot(returnUrl)))
         {
@@ -229,8 +232,23 @@ internal static partial class FederationEndpoints
             return Failed("provider_unknown");
         }
 
-        // A fresh sign-in was asked for: the provider's own single sign-on session, from before, doesn't count.
-        if (!FreshSignIn.ProviderAuthenticatedInTime(FreshSignIn.AuthTime(principal.GetClaim(Claims.AuthenticationTime)), FreshSignIn.RequiredAfter(returnUrl, time.GetUtcNow())))
+        // A fresh sign-in was asked for: the provider's own single sign-on session, from before, doesn't count. A provider that
+        // must say when it authenticated the user (RequireAuthTime) and doesn't fails the round too.
+        // Whether this was a fresh round was decided at the challenge and kept in the protected state (D36): only then is a proof
+        // stamped. The return URL's own time is still checked, so a URL asking for more than the state never gets less.
+        var freshMarker = silent ? null
+            : result.Properties?.Items.TryGetValue(FreshSignIn.StateKey, out var marked) == true ? FreshSignIn.FromState(marked) : null;
+        var requiredAfter = new[] { freshMarker, FreshSignIn.RequiredAfter(returnUrl, time.GetUtcNow()) }.Max();
+        var providerAuthenticatedAt = FreshSignIn.AuthTime(principal.GetClaim(Claims.AuthenticationTime));
+        var providerInfo = mapper.Providers.First(known => string.Equals(known.Name, provider, StringComparison.Ordinal));
+        if (!FreshSignIn.ProviderAuthenticatedInTime(providerAuthenticatedAt, requiredAfter, providerInfo.RequireAuthTime))
+        {
+            return Failed(FreshSignIn.ReauthenticationRequired);
+        }
+
+        // A provider that must say when it authenticated the user (RequireAuthTime) and doesn't: refused for any round, fresh or
+        // not (D37, fail closed), so no sign-in from it ever has to guess its authentication time.
+        if (providerInfo.RequireAuthTime && providerAuthenticatedAt is null)
         {
             return Failed(FreshSignIn.ReauthenticationRequired);
         }
@@ -248,9 +266,9 @@ internal static partial class FederationEndpoints
         // provider, changes nothing here: no account is created and no one is signed in.
         DateTimeOffset? silentlySignedInAt = null;
         AuthenticationProperties? silentCookie = null;
+        var current = await context.AuthenticateAsync(signInScheme).ConfigureAwait(false);
         if (silent)
         {
-            var current = await context.AuthenticateAsync(signInScheme).ConfigureAwait(false);
             if (!current.Succeeded
                 || !string.Equals(SignInPrincipal.ProviderOf(current.Principal), provider, StringComparison.Ordinal)
                 || !UpstreamIdentity.IsLogin(current.Principal, identity.Value.Login)
@@ -279,9 +297,28 @@ internal static partial class FederationEndpoints
         var now = time.GetUtcNow();
         var signIn = SignInPrincipal.Create(signedIn.Value.AccountId, signedIn.Value.Strength, silentlySignedInAt ?? now, names, signInScheme, provider, upstream);
 
+        // When the user authenticated (D37): the provider's own time, not the callback's, so an answer from the provider's
+        // single sign-on session renews neither max_age nor step-up. A silent round keeps the browser's value; a provider that
+        // doesn't say counts as now only for a fresh round, otherwise as no fresher than the browser's sign-in to this account,
+        // and as unknown without one (no auth_time, no step-up, max_age unmet).
+        UpstreamIdentity.BindLogin(signIn, identity.Value.Login);
+        var existing = UpstreamIdentity.ReusableAuthenticatedAt(current.Succeeded ? current.Principal : null, signIn, names, identity.Value.Login);
+        SignInPrincipal.WithAuthenticatedAt(signIn, silent && existing is { } kept
+            ? kept
+            : SignInPrincipal.ProviderAuthenticatedAt(providerAuthenticatedAt, now, freshRound: freshMarker is not null, existing));
+
+        // Only the answer to a fresh round the challenge asked for (its marker in the protected state), which the provider was
+        // asked to make interactive (prompt=login, max_age) and whose auth_time passed above, proves a fresh sign-in, and only for
+        // the request it returns to (D36). Any other callback, one the provider may have answered from its single sign-on
+        // session, signs the browser in but proves nothing.
+        if (freshMarker is { } freshAfter)
+        {
+            FreshSignIn.Stamp(signIn, freshAfter, returnUrl);
+        }
+
         // A provider whose sessions are checked again: keep its refresh token with the session. Without one the session couldn't
         // be checked, so the sign-in doesn't count (grant this server offline_access at the provider).
-        if (mapper.Providers.First(known => string.Equals(known.Name, provider, StringComparison.Ordinal)).SessionCheckInterval is not null)
+        if (providerInfo.SessionCheckInterval is not null)
         {
             if (result.Properties?.GetTokenValue(OpenIddictClientAspNetCoreConstants.Tokens.RefreshToken) is not { Length: > 0 } refreshToken)
             {

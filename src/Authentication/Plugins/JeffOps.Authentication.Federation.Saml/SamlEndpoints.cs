@@ -81,14 +81,17 @@ public static partial class SamlEndpoints
         }
 
         // The client asked for a fresh sign-in: so does this server, of the provider.
-        if (Application.Federation.FreshSignIn.RequiredAfter(LocalOrRoot(returnUrl), saml.Time.GetUtcNow()) is not null)
+        // Decided here, once, and kept in the protected state (D36): only then does the response stamp a proof.
+        var freshAfter = Application.Federation.FreshSignIn.RequiredAfter(LocalOrRoot(returnUrl), saml.Time.GetUtcNow());
+        if (freshAfter is not null)
         {
             request.ForceAuthn = true;
         }
 
         // The request id binds the response to this browser: the cookie must come back with an answer to this request.
         var expires = saml.Time.GetUtcNow() + settings.SignInTimeout;
-        var state = string.Create(CultureInfo.InvariantCulture, $"{request.IdAsString}|{expires.ToUnixTimeSeconds()}|{LocalOrRoot(returnUrl)}");
+        var fresh = freshAfter is { } after ? Application.Federation.FreshSignIn.ToState(after) : "-";
+        var state = string.Create(CultureInfo.InvariantCulture, $"{request.IdAsString}|{expires.ToUnixTimeSeconds()}|{fresh}|{LocalOrRoot(returnUrl)}");
         context.Response.Cookies.Append(CookieName(provider), saml.Protector.Protect(state), new CookieOptions
         {
             HttpOnly = true,
@@ -126,7 +129,7 @@ public static partial class SamlEndpoints
             return BackToLogin("/", "provider_error");
         }
 
-        var (requestId, returnUrl) = ReadState(context, provider, saml);
+        var (requestId, returnUrl, freshMarker) = ReadState(context, provider, saml);
         context.Response.Cookies.Delete(CookieName(provider), new CookieOptions { Path = $"/{Prefix}/{provider}", Secure = context.Request.IsHttps, SameSite = SameSiteMode.None });
         if (requestId is null)
         {
@@ -226,7 +229,9 @@ public static partial class SamlEndpoints
         var authenticatedAt = assertion.Statements.OfType<Saml2AuthenticationStatement>().FirstOrDefault()?.AuthenticationInstant is { } instant
             ? new DateTimeOffset(DateTime.SpecifyKind(instant, DateTimeKind.Utc))
             : (DateTimeOffset?)null;
-        if (!Application.Federation.FreshSignIn.ProviderAuthenticatedInTime(authenticatedAt, Application.Federation.FreshSignIn.RequiredAfter(returnUrl, saml.Time.GetUtcNow())))
+        // A fresh round (decided at the challenge, or asked by the return URL) needs the AuthnInstant: never trusted without it.
+        var requiredAfter = new[] { freshMarker, Application.Federation.FreshSignIn.RequiredAfter(returnUrl, saml.Time.GetUtcNow()) }.Max();
+        if (!Application.Federation.FreshSignIn.ProviderAuthenticatedInTime(authenticatedAt, requiredAfter, requireAuthenticationTime: true))
         {
             LogRejected(logger, provider, "authenticated before the fresh sign-in the client asked for");
             return BackToLogin(returnUrl, Application.Federation.FreshSignIn.ReauthenticationRequired);
@@ -257,6 +262,22 @@ public static partial class SamlEndpoints
         var scheme = saml.TokenServer.Value.SignInScheme;
         // Remember where the session came from, so signing out here can sign out at the provider too (single logout).
         var principal = SignInPrincipal.Create(signedIn.Value.AccountId, signedIn.Value.Strength, saml.Time.GetUtcNow(), names, scheme, provider);
+
+        // When the user authenticated: the assertion's AuthnInstant, not now (D37); without one, no fresher than the browser's
+        // sign-in through this provider and login (UpstreamIdentity.ReusableAuthenticatedAt), otherwise unknown.
+        var current = await context.AuthenticateAsync(scheme).ConfigureAwait(false);
+        Application.Federation.UpstreamIdentity.BindLogin(principal, identity.Value.Login);
+        var existing = Application.Federation.UpstreamIdentity.ReusableAuthenticatedAt(current.Succeeded ? current.Principal : null, principal, names, identity.Value.Login);
+        SignInPrincipal.WithAuthenticatedAt(principal, SignInPrincipal.ProviderAuthenticatedAt(authenticatedAt, saml.Time.GetUtcNow(), freshRound: false, existing));
+
+        // The answer to a fresh round the challenge asked for (ForceAuthn, AuthnInstant present and checked above) proves a fresh
+        // sign-in for the request it returns to, and only that one (D36); any other answer may have come from the provider's
+        // session.
+        if (freshMarker is { } freshAfter && authenticatedAt is not null)
+        {
+            Application.Federation.FreshSignIn.Stamp(principal, freshAfter, returnUrl);
+        }
+
         var session = (ClaimsIdentity)principal.Identity!;
         session.AddClaim(new Claim(SamlSignOut.ProviderClaim, provider));
         session.AddClaim(new Claim(SamlSignOut.NameIdClaim, assertion.Subject.NameId.Value));
@@ -516,20 +537,30 @@ public static partial class SamlEndpoints
                 </md:KeyDescriptor>
             """;
 
-    private static (string? RequestId, string ReturnUrl) ReadState(HttpContext context, string provider, SamlServices saml)
+    /// <summary>
+    /// The pending request: its id, its return URL and, when the challenge asked for a fresh sign-in, the time it must follow
+    /// (D36). State is <c>id|expires|fresh|returnUrl</c> (<c>fresh</c> Unix seconds or <c>-</c>); the earlier
+    /// <c>id|expires|returnUrl</c> (a return URL always starts with <c>/</c>) reads as not fresh.
+    /// </summary>
+    private static (string? RequestId, string ReturnUrl, DateTimeOffset? FreshAfter) ReadState(HttpContext context, string provider, SamlServices saml)
     {
         if (!context.Request.Cookies.TryGetValue(CookieName(provider), out var value) || string.IsNullOrEmpty(value))
         {
-            return (null, "/");
+            return (null, "/", null);
         }
 
         try
         {
-            var parts = saml.Protector.Unprotect(value).Split('|', 3);
-            if (parts.Length == 3 && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var expires)
+            var parts = saml.Protector.Unprotect(value).Split('|', 4);
+            if (parts.Length >= 3 && long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var expires)
                 && DateTimeOffset.FromUnixTimeSeconds(expires) > saml.Time.GetUtcNow())
             {
-                return (parts[0], LocalOrRoot(parts[2]));
+                if (parts.Length == 4 && (parts[2] == "-" || Application.Federation.FreshSignIn.FromState(parts[2]) is not null))
+                {
+                    return (parts[0], LocalOrRoot(parts[3]), Application.Federation.FreshSignIn.FromState(parts[2]));
+                }
+
+                return (parts[0], LocalOrRoot(string.Join('|', parts[2..])), null);
             }
         }
         catch (CryptographicException)
@@ -537,7 +568,7 @@ public static partial class SamlEndpoints
             // Tampered with or from an old key ring: no pending sign-in.
         }
 
-        return (null, "/");
+        return (null, "/", null);
     }
 
     private static readonly HashSet<string> ReservedClaimTypes =

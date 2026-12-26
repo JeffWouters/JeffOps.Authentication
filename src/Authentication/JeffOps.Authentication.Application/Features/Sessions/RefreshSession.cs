@@ -38,7 +38,14 @@ public sealed class RefreshSessionHandler(
             return Error.Unauthorized(GrantErrors.SessionExpired, "This session has no recorded sign-in time. Sign in again.");
         }
 
-        var signedInAt = DateTimeOffset.FromUnixTimeSeconds(signedInSeconds);
+        // D37: the session's lifetime and revocation count from its sign-in (auth_time), step-up from when the user authenticated
+        // (jeffops:authenticated_at). Without that claim (nobody knew, or a grant from before it existed) it is unknown: no
+        // step-up, fail closed.
+        var signedInAt = DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(signedInSeconds, 0, 253402300799));
+        DateTimeOffset? authenticatedAt = long.TryParse(stored.FindFirst(names.AuthenticatedAt)?.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var authenticatedSeconds)
+            ? DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(authenticatedSeconds, 0, 253402300799))
+            : null;
+
         var lifetime = options.Value.SessionLifetimeOf(command.ClientId);
         if (SessionLifetime.HasExpired(signedInAt, time.GetUtcNow(), lifetime))
         {
@@ -88,7 +95,7 @@ public sealed class RefreshSessionHandler(
             return standing.Error;
         }
 
-        var claims = sessions.UserClaims(account, strength, signedInAt, standing.Value);
+        var claims = sessions.UserClaims(account, strength, signedInAt, standing.Value, authenticatedAt, authenticationTimeUnknown: authenticatedAt is null);
         if (sessionId is not null)
         {
             claims.Add(new Claim(names.SessionId, sessionId));

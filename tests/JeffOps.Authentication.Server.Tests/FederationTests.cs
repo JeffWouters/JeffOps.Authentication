@@ -10,6 +10,7 @@ using JeffOps.Authentication.Domain.Accounts;
 using JeffOps.Authentication.Federation.Entra;
 using JeffOps.Authentication.Federation.Oidc;
 using JeffOps.Authentication.Infrastructure.Persistence;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Http;
@@ -164,16 +165,18 @@ public sealed class FederationTests
     }
 
     /// <summary>Plays the browser: follows the redirects between the two servers, carrying each one's cookies.</summary>
-    private static async Task<HttpResponseMessage> SignInThroughUpstreamAsync(TokenServerHost downstream, TokenServerHost upstream, Browser browser, Guid upstreamAccount, string returnUrl = "/done")
+    private static async Task<HttpResponseMessage> SignInThroughUpstreamAsync(
+        TokenServerHost downstream, TokenServerHost upstream, Browser browser, Guid upstreamAccount, string returnUrl = "/done", DateTimeOffset? upstreamAuthenticatedAt = null)
     {
         // 1. Downstream sends the browser to the upstream authorize endpoint.
         var challenge = await browser.GetAsync(downstream, $"signin/upstream?returnUrl={Uri.EscapeDataString(returnUrl)}");
         challenge.StatusCode.ShouldBe(HttpStatusCode.Redirect, await challenge.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
         challenge.Headers.Location!.Host.ShouldBe("upstream.test");
 
-        // 2. The user is signed in at the upstream provider, which redirects back with a code.
+        // 2. The user is signed in at the upstream provider (by default just now; earlier: its single sign-on session), which
+        // redirects back with a code.
         using var authorize = new HttpRequestMessage(HttpMethod.Get, challenge.Headers.Location.PathAndQuery);
-        authorize.Headers.Add(HeaderSignIn.Header, $"{upstreamAccount}|pwd,mfa|{upstream.Time.GetUtcNow().ToUnixTimeSeconds()}");
+        authorize.Headers.Add(HeaderSignIn.Header, $"{upstreamAccount}|pwd,mfa|{(upstreamAuthenticatedAt ?? upstream.Time.GetUtcNow()).ToUnixTimeSeconds()}");
         var upstreamResponse = await upstream.Client.SendAsync(authorize, TestContext.Current.CancellationToken);
         upstreamResponse.StatusCode.ShouldBe(HttpStatusCode.Redirect);
         upstreamResponse.Headers.Location!.ToString().ShouldStartWith("https://localhost/signin/callback/upstream");
@@ -794,6 +797,151 @@ public sealed class FederationTests
         downstream.Time.Advance(TimeSpan.FromHours(1));
         var stale = $"/done?jeffops_signed_in_after={downstream.Time.GetUtcNow().ToUnixTimeSeconds()}";
         (await SignInAsync(stale)).Headers.Location!.OriginalString.ShouldContain("error=reauthentication_required");
+    }
+
+    [Fact]
+    public async Task A_sign_in_that_wasn_t_made_fresh_for_the_request_never_answers_prompt_login()
+    {
+        // D36: the client asks for prompt=login; the browser (or a page driving it) then signs in through the provider for
+        // another return URL, which the provider may answer from its single sign-on session, and comes back to the request.
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream);
+        var lin = await upstream.CreateAccountAsync("lin@upstream.example");
+        using var browser = new Browser(downstream);
+        await SignInThroughUpstreamAsync(downstream, upstream, browser, lin.Id);
+        downstream.Time.Advance(TimeSpan.FromMinutes(5));
+        upstream.Time.Advance(TimeSpan.FromMinutes(5));
+
+        var (authorize, verifier) = AuthorizePath("openid api");
+        var asked = await browser.GetAsync(downstream, authorize + "&prompt=login");
+        asked.StatusCode.ShouldBe(HttpStatusCode.Redirect);
+        var location = new Uri(new Uri("https://localhost/"), asked.Headers.Location!);
+        location.AbsolutePath.ShouldBe("/account/login");
+        var returnUrl = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(location.Query)["ReturnUrl"].ToString();
+        returnUrl.ShouldStartWith("/connect/authorize?");
+        returnUrl.ShouldContain(FreshSignIn.Parameter);
+
+        // Signed in just now, after the request, but not for it: no code, sign in again.
+        (await SignInThroughUpstreamAsync(downstream, upstream, browser, lin.Id, returnUrl: "/done")).Headers.Location!.OriginalString.ShouldBe("/done");
+        var crafted = await browser.GetAsync(downstream, returnUrl);
+        crafted.Headers.Location!.OriginalString.ShouldNotStartWith(TokenServerHost.BffRedirect, customMessage: "a sign-in for another URL proves nothing");
+
+        // The fresh round for this request itself completes it: upstream is asked for prompt=login and the user signs in there
+        // just now (played by upstream's own fresh-sign-in cookie for that request: its return URL would be too long to
+        // bounce through its login page here).
+        var back = await FreshRoundThroughUpstreamAsync(downstream, upstream, browser, lin.Id, returnUrl);
+        back.Headers.Location!.OriginalString.ShouldBe(returnUrl);
+        var code = await browser.GetAsync(downstream, returnUrl);
+        code.Headers.Location!.OriginalString.ShouldStartWith(TokenServerHost.BffRedirect + "?code=");
+        (await RedeemAsync(downstream, code.Headers.Location, verifier)).AccessToken.ShouldNotBeNull();
+
+        // And a session reused without prompt=login still gets its code straight away.
+        var (reused, _) = await AuthorizeWithBrowserAsync(downstream, browser);
+        reused.OriginalString.ShouldStartWith(TokenServerHost.BffRedirect + "?code=");
+    }
+
+    /// <summary>
+    /// Plays a fresh round for <paramref name="returnUrl"/>: downstream asks upstream for prompt=login and the user signs in
+    /// there just now (played by upstream's own fresh-sign-in cookie for that request: its return URL would be too long to
+    /// bounce through its login page here). Returns downstream's callback response.
+    /// </summary>
+    private static async Task<HttpResponseMessage> FreshRoundThroughUpstreamAsync(TokenServerHost downstream, TokenServerHost upstream, Browser browser, Guid upstreamAccount, string returnUrl)
+    {
+        var challenge = await browser.GetAsync(downstream, $"signin/upstream?returnUrl={Uri.EscapeDataString(returnUrl)}");
+        var atProvider = challenge.Headers.Location!;
+        TokenServerHost.QueryValue(atProvider, "prompt").ShouldBe("login");
+        using var atUpstream = new HttpRequestMessage(HttpMethod.Get, atProvider.PathAndQuery);
+        var now = upstream.Time.GetUtcNow().ToUnixTimeSeconds();
+        atUpstream.Headers.Add(HeaderSignIn.Header, $"{upstreamAccount}|pwd,mfa|{now}");
+        var fresh = upstream.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("JeffOps.Authentication.FreshSignIn.v1").ToTimeLimitedDataProtector()
+            .Protect($"{now}|{Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(atProvider.PathAndQuery)))}", TimeSpan.FromMinutes(5));
+        atUpstream.Headers.Add("Cookie", $"__Host-jeffops-fresh={fresh}; jeffops-fresh={fresh}");
+        var answer = await upstream.Client.SendAsync(atUpstream, TestContext.Current.CancellationToken);
+        answer.Headers.Location!.ToString().ShouldStartWith("https://localhost/signin/callback/upstream");
+        return await browser.GetAsync(downstream, answer.Headers.Location.PathAndQuery);
+    }
+
+    [Fact]
+    public async Task An_answer_from_the_provider_s_single_sign_on_session_renews_neither_auth_time_nor_step_up()
+    {
+        // D37: a sign-in round the user didn't take part in (the provider answered from its session) signs the browser in
+        // again (auth_time: that sign-in), but jeffops:authenticated_at keeps the provider's own, older time and step-up goes
+        // by it; only a fresh round renews it.
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream);
+        var lin = await upstream.CreateAccountAsync("lin@upstream.example");
+        using var browser = new Browser(downstream);
+        var authenticated = upstream.Time.GetUtcNow();
+        await SignInThroughUpstreamAsync(downstream, upstream, browser, lin.Id);
+        var first = await TokensAsync(downstream, browser);
+        first.Claims("auth_time").ShouldBe([downstream.Time.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+        first.Claims(SignInPrincipal.AuthenticatedAtClaim).ShouldBe([authenticated.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+        first.Claims("step_up").ShouldBe(["mfa"]);
+
+        // An hour later the browser goes through the provider again; it answers from its session of an hour ago.
+        downstream.Time.Advance(TimeSpan.FromHours(1));
+        upstream.Time.Advance(TimeSpan.FromHours(1));
+        (await SignInThroughUpstreamAsync(downstream, upstream, browser, lin.Id, upstreamAuthenticatedAt: authenticated)).Headers.Location!.OriginalString.ShouldBe("/done");
+        var again = await TokensAsync(downstream, browser);
+        again.Claims("auth_time").ShouldBe([downstream.Time.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)],
+            "auth_time is this server's sign-in");
+        again.Claims(SignInPrincipal.AuthenticatedAtClaim).ShouldBe([authenticated.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)],
+            "the callback's own time is not when the user authenticated");
+        again.Claims("step_up").ShouldBeEmpty("step-up goes by the authentication, an hour old");
+
+        // A real fresh round renews both.
+        var (authorize, verifier) = AuthorizePath("openid api");
+        var asked = await browser.GetAsync(downstream, authorize + "&prompt=login");
+        var location = new Uri(new Uri("https://localhost/"), asked.Headers.Location!);
+        var returnUrl = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(location.Query)["ReturnUrl"].ToString();
+        (await FreshRoundThroughUpstreamAsync(downstream, upstream, browser, lin.Id, returnUrl)).Headers.Location!.OriginalString.ShouldBe(returnUrl);
+        var code = await browser.GetAsync(downstream, returnUrl);
+        code.Headers.Location!.OriginalString.ShouldStartWith(TokenServerHost.BffRedirect + "?code=");
+        var renewed = await RedeemAsync(downstream, code.Headers.Location, verifier);
+        renewed.Claims(SignInPrincipal.AuthenticatedAtClaim).ShouldBe([upstream.Time.GetUtcNow().ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+        renewed.Claims("step_up").ShouldBe(["mfa"]);
+    }
+
+    [Fact]
+    public async Task Whether_a_round_is_fresh_is_decided_once_at_its_start()
+    {
+        // A return URL whose required time is a few seconds ahead isn't fresh at the challenge (no prompt=login is sent) but
+        // would be by the callback; it must not get a proof for a round the provider was never asked to make interactive.
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream);
+        var lin = await upstream.CreateAccountAsync("lin@upstream.example");
+        using var browser = new Browser(downstream);
+        await SignInThroughUpstreamAsync(downstream, upstream, browser, lin.Id);
+
+        var (authorize, _) = AuthorizePath("openid api");
+        var asked = await browser.GetAsync(downstream, authorize + "&prompt=login");
+        var location = new Uri(new Uri("https://localhost/"), asked.Headers.Location!);
+        var returnUrl = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(location.Query)["ReturnUrl"].ToString();
+        var ahead = downstream.Time.GetUtcNow().AddSeconds(3).ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var crafted = System.Text.RegularExpressions.Regex.Replace(returnUrl, $"{FreshSignIn.Parameter}=\\d+", $"{FreshSignIn.Parameter}={ahead}");
+        crafted.ShouldNotBe(returnUrl);
+
+        var challenge = await browser.GetAsync(downstream, $"signin/upstream?returnUrl={Uri.EscapeDataString(crafted)}");
+        TokenServerHost.QueryValue(challenge.Headers.Location!, "prompt").ShouldBeNull("the round didn't ask for a fresh sign-in");
+        downstream.Time.Advance(TimeSpan.FromSeconds(3));
+        upstream.Time.Advance(TimeSpan.FromSeconds(3));
+        using var atUpstream = new HttpRequestMessage(HttpMethod.Get, challenge.Headers.Location!.PathAndQuery);
+        atUpstream.Headers.Add(HeaderSignIn.Header, $"{lin.Id}|pwd,mfa|{upstream.Time.GetUtcNow().ToUnixTimeSeconds()}");
+        var answer = await upstream.Client.SendAsync(atUpstream, TestContext.Current.CancellationToken);
+        (await browser.GetAsync(downstream, answer.Headers.Location!.PathAndQuery)).Headers.Location!.OriginalString.ShouldBe(crafted);
+
+        (await browser.GetAsync(downstream, crafted)).Headers.Location!.OriginalString.ShouldNotStartWith(TokenServerHost.BffRedirect,
+            customMessage: "no proof without a fresh round asked for at the start");
+    }
+
+    private static async Task<TokenResponse> TokensAsync(TokenServerHost downstream, Browser browser)
+    {
+        var (authorize, verifier) = AuthorizePath("openid api");
+        var code = await browser.GetAsync(downstream, authorize);
+        code.Headers.Location!.OriginalString.ShouldStartWith(TokenServerHost.BffRedirect + "?code=");
+        var tokens = await RedeemAsync(downstream, code.Headers.Location, verifier);
+        tokens.AccessToken.ShouldNotBeNull();
+        return tokens;
     }
 
     [Fact]

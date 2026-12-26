@@ -72,7 +72,7 @@ public static class UpstreamIdentity
             || claimType == names.Subject || claimType == names.Tenant || claimType == names.Organization || claimType == names.Workspace
             || claimType == names.Level || claimType == names.ActingTenant || claimType == names.ServicePermission || claimType == names.PatCeiling
             || claimType == names.DelegationScope || claimType == names.StepUp || claimType == names.AuthenticationMethods
-            || claimType == names.AuthenticationTime || claimType == names.CredentialType || claimType == names.Email || claimType == names.Name
+            || claimType == names.AuthenticationTime || claimType == names.AuthenticatedAt || claimType == names.CredentialType || claimType == names.Email || claimType == names.Name
             || claimType == names.SessionId || names.IsImpersonationMarker(claimType);
     }
 
@@ -106,15 +106,65 @@ public static class UpstreamIdentity
         }
     }
 
+    /// <summary>
+    /// The sign-in cookie's record of the provider login it came from, for every provider (a tenant's too, whose identity is
+    /// otherwise not kept): a SHA-256 of issuer and subject. Cookie only, never in tokens.
+    /// </summary>
+    public const string LoginClaim = "jeffops:login";
+
+    /// <summary>Records on a sign-in principal the provider login it came from (<see cref="LoginClaim"/>).</summary>
+    public static ClaimsPrincipal BindLogin(ClaimsPrincipal signIn, ExternalLoginKey login)
+    {
+        ArgumentNullException.ThrowIfNull(signIn);
+        ArgumentNullException.ThrowIfNull(login);
+        if (signIn.Identity is ClaimsIdentity identity && identity.FindFirst(LoginClaim) is null)
+        {
+            identity.AddClaim(new Claim(LoginClaim, LoginHash(login)));
+        }
+
+        return signIn;
+    }
+
     /// <summary>Whether a sign-in (the sign-in cookie's principal) came from <paramref name="login"/> at its provider.</summary>
     public static bool IsLogin(ClaimsPrincipal? signIn, ExternalLoginKey login)
     {
         ArgumentNullException.ThrowIfNull(login);
+        if (signIn?.FindFirst(LoginClaim)?.Value is { Length: > 0 } hash)
+        {
+            return string.Equals(hash, LoginHash(login), StringComparison.Ordinal);
+        }
+
         return signIn?.FindFirst(SignInPrefix + IssuerClaim)?.Value is { Length: > 0 } issuer
             && signIn.FindFirst(SignInPrefix + SubjectClaim)?.Value is { Length: > 0 } subject
             && string.Equals(issuer, login.Issuer, StringComparison.Ordinal)
             && string.Equals(subject, login.Subject, StringComparison.Ordinal);
     }
+
+    /// <summary>
+    /// When the browser's current sign-in says the user authenticated, if a provider's new answer may reuse it (D37): only for
+    /// the same account, through the same provider and the same login there, and not when the new answer is multi-factor and
+    /// the current sign-in wasn't. Otherwise null (unknown): the new answer gets nothing from the cookie.
+    /// </summary>
+    public static DateTimeOffset? ReusableAuthenticatedAt(ClaimsPrincipal? current, ClaimsPrincipal next, ClaimNames names, ExternalLoginKey login)
+    {
+        ArgumentNullException.ThrowIfNull(next);
+        ArgumentNullException.ThrowIfNull(names);
+        ArgumentNullException.ThrowIfNull(login);
+        var nextStrength = new Domain.Sessions.AuthenticationStrength(next.FindAll(names.AuthenticationMethods).Select(claim => claim.Value));
+        var currentStrength = new Domain.Sessions.AuthenticationStrength((current?.FindAll(names.AuthenticationMethods) ?? []).Select(claim => claim.Value));
+        return current is not null
+            && current.FindFirst(names.Subject)?.Value is { Length: > 0 } subject
+            && string.Equals(subject, next.FindFirst(names.Subject)?.Value, StringComparison.Ordinal)
+            && SignInPrincipal.ProviderOf(current) is { } provider
+            && string.Equals(provider, SignInPrincipal.ProviderOf(next), StringComparison.Ordinal)
+            && IsLogin(current, login)
+            && (!nextStrength.IsMultiFactor || currentStrength.IsMultiFactor)
+                ? SignInPrincipal.AuthenticatedAt(current, names)
+                : null;
+    }
+
+    private static string LoginHash(ExternalLoginKey login) =>
+        Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{login.Issuer}\n{login.Subject}")));
 
     /// <summary>The upstream claims <paramref name="client"/> gets from a sign-in (the sign-in cookie's principal).</summary>
     public static IReadOnlyList<Claim> FromSignIn(ClaimsPrincipal? signIn, ClientDefinition? client, ClaimNames names)
