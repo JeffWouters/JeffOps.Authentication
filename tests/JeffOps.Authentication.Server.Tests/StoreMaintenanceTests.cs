@@ -14,7 +14,7 @@ public sealed class StoreMaintenanceTests
     [Fact]
     public async Task Of_instances_asking_together_exactly_one_runs_a_pass_and_none_again_within_the_interval()
     {
-        await using var server = await TokenServerHost.StartAsync();
+        await using var server = await StartWithoutBackgroundMaintenanceAsync();
         var instances = Enumerable.Range(0, 6).Select(_ => ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services)).ToList();
         var interval = StoreMaintenance.SweepInterval;
         var ct = TestContext.Current.CancellationToken;
@@ -32,7 +32,7 @@ public sealed class StoreMaintenanceTests
     [Fact]
     public async Task A_wake_up_runs_the_sweep_and_the_prune_only_on_the_instance_that_claims_them()
     {
-        await using var server = await TokenServerHost.StartAsync();
+        await using var server = await StartWithoutBackgroundMaintenanceAsync();
         var ct = TestContext.Current.CancellationToken;
         var first = ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services);
         var second = ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services);
@@ -54,7 +54,7 @@ public sealed class StoreMaintenanceTests
     [Fact]
     public async Task A_failed_pass_hands_its_lease_back_so_the_next_wake_up_runs_it_again()
     {
-        await using var server = await TokenServerHost.StartAsync();
+        await using var server = await StartWithoutBackgroundMaintenanceAsync();
         var ct = TestContext.Current.CancellationToken;
         var first = ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services);
         var second = ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services);
@@ -69,7 +69,7 @@ public sealed class StoreMaintenanceTests
     [Fact]
     public async Task A_running_pass_holds_its_lease_until_its_deadline_and_is_stopped_there()
     {
-        await using var server = await TokenServerHost.StartAsync();
+        await using var server = await StartWithoutBackgroundMaintenanceAsync();
         var ct = TestContext.Current.CancellationToken;
         var first = ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services);
         var second = ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services);
@@ -101,6 +101,14 @@ public sealed class StoreMaintenanceTests
         db.ReplayEntries.Add(new ReplayEntry("lease-test", server.Time.GetUtcNow().AddSeconds(-1).ToUnixTimeMilliseconds()));
         await db.SaveChangesAsync(TestContext.Current.CancellationToken);
     }
+
+    /// <summary>
+    /// A server without its own background <see cref="StoreMaintenance"/>, for tests that drive their own instances: the hosted one
+    /// waits on the same fake clock, so advancing it would wake a third instance that races the test's for the lease.
+    /// </summary>
+    private static Task<TokenServerHost> StartWithoutBackgroundMaintenanceAsync() =>
+        TokenServerHost.StartAsync(configure: builder =>
+            builder.Services.Remove(builder.Services.Single(service => service.ImplementationType == typeof(StoreMaintenance))));
 
     private static async Task<int> ReplayEntriesAsync(TokenServerHost server)
     {

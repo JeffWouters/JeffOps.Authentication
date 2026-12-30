@@ -94,7 +94,10 @@ public sealed class AccountDeletionTests
         return rules;
     }
 
-    /// <summary>A server whose passes run only when a test sweeps, not on the background timer that advancing the clock would fire.</summary>
+    /// <summary>
+    /// A server whose passes run only when a test sweeps, not on the background timers that advancing the clock would fire: neither
+    /// the inactive-account pass nor the store's maintenance, whose sweep would otherwise write to the same tables as a test's pass.
+    /// </summary>
     private static Task<TokenServerHost> StartSweepingAsync(Dictionary<string, string?> settings, ConcurrentQueue<AccountDeletionNotice>? notices, Action<WebApplicationBuilder>? configure = null) =>
         TokenServerHost.StartAsync(settings, configure: builder =>
         {
@@ -104,6 +107,7 @@ public sealed class AccountDeletionTests
             }
 
             builder.Services.Remove(builder.Services.Single(service => service.ImplementationType == typeof(Infrastructure.Server.InactiveAccountMaintenance)));
+            builder.Services.Remove(builder.Services.Single(service => service.ImplementationType == typeof(Infrastructure.Server.StoreMaintenance)));
             configure?.Invoke(builder);
         });
 

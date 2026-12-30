@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.WebUtilities;
 using JeffOps.Authentication.Abstractions.Claims;
 using JeffOps.Authentication.Application;
 using JeffOps.Authentication.Application.Federation;
@@ -100,7 +101,7 @@ internal static partial class FederationEndpoints
             [OpenIddictClientAspNetCoreConstants.Properties.ProviderName] = provider,
         })
         {
-            RedirectUri = LocalOrRoot(returnUrl),
+            RedirectUri = StateReturnTarget(LocalOrRoot(returnUrl)),
         };
 
         if (!string.IsNullOrWhiteSpace(login_hint))
@@ -339,6 +340,33 @@ internal static partial class FederationEndpoints
     /// <summary>Only local paths: a return URL pointing elsewhere would make sign-in an open redirect.</summary>
     internal static string LocalOrRoot(string? returnUrl) =>
         Abstractions.Http.LocalRedirect.OrRoot(returnUrl);
+
+    /// <summary>The longest return target kept in the sign-in state as it is; longer ones keep only their path.</summary>
+    internal const int MaxStateReturnLength = 400;
+
+    /// <summary>
+    /// The return target kept in the sign-in state, which goes to the provider inside the authorize URL. A long one (a page address with a long
+    /// query or fragment) makes that URL too long for the provider (AADSTS90015), so over the limit only the path is kept.
+    /// </summary>
+    /// <summary>Whether the URL names a parameter the callback decides from, decoded as the callback decodes it (a percent-encoded name counts).</summary>
+    internal static bool CarriesDecisions(string local)
+    {
+        var path = local.Split('#')[0];
+        var query = path.IndexOf('?');
+        if (query < 0) return false;
+        return QueryHelpers.ParseQuery(path[(query + 1)..]).Keys.Any(key =>
+            string.Equals(key, "client_id", StringComparison.OrdinalIgnoreCase) || key.StartsWith("jeffops_", StringComparison.OrdinalIgnoreCase));
+    }
+
+    internal static string StateReturnTarget(string local)
+    {
+        if (local.Length <= MaxStateReturnLength) return local;
+        // The callback decides silent mode, the client and the fresh-sign-in round from this URL's own parameters (security review): a URL that
+        // carries any of them is kept whole, so a decision never changes. Only plain page navigation (no marker) is cut to its path.
+        if (CarriesDecisions(local)) return local;
+        var cut = local.IndexOfAny(['?', '#']);
+        return cut > 0 ? local[..cut] : local;
+    }
 
     [LoggerMessage(EventId = 8834, Level = LogLevel.Warning, Message = "Provider {Provider} returned no refresh token, so its sessions can't be checked again; the sign-in was refused. Grant this server offline_access at the provider.")]
     private static partial void LogNoRefreshToken(ILogger logger, string provider);
