@@ -4,7 +4,6 @@ using JeffOps.Authentication.Infrastructure.Server;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using OpenIddict.EntityFrameworkCore.Models;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 
@@ -80,7 +79,7 @@ public sealed class StoreSweepTests
     }
 
     private static Task SweepAsync(TokenServerHost host) =>
-        host.Services.GetServices<IHostedService>().OfType<StoreMaintenance>().Single().SweepAsync(TestContext.Current.CancellationToken);
+        ActivatorUtilities.CreateInstance<StoreMaintenance>(host.Services).SweepAsync(TestContext.Current.CancellationToken);
 
     private static async Task<int> CountAsync(TokenServerHost host, string type)
     {

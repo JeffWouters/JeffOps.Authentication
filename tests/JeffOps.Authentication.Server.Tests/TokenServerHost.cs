@@ -79,7 +79,8 @@ internal sealed class TokenServerHost : IAsyncDisposable
         bool malformedForms = true,
         Action<WebApplication>? first = null,
         bool refuseMultipart = true,
-        ServerKeys keys = ServerKeys.Database)
+        ServerKeys keys = ServerKeys.Database,
+        bool storeMaintenance = false)
     {
         if (keys == ServerKeys.RemoteWithLocalSigning)
         {
@@ -103,7 +104,7 @@ internal sealed class TokenServerHost : IAsyncDisposable
             : TestDatabase.SqliteFile("auth");
         try
         {
-            return await StartAsync(connectionString, time, tenants, overrides, environment, configure, cookieSignIn, map, malformedForms, first, refuseMultipart);
+            return await StartAsync(connectionString, time, tenants, overrides, environment, configure, cookieSignIn, map, malformedForms, first, refuseMultipart, storeMaintenance);
         }
         catch
         {
@@ -124,7 +125,8 @@ internal sealed class TokenServerHost : IAsyncDisposable
         Action<WebApplication>? map,
         bool malformedForms,
         Action<WebApplication>? first,
-        bool refuseMultipart)
+        bool refuseMultipart,
+        bool storeMaintenance)
     {
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { EnvironmentName = environment });
         builder.WebHost.UseTestServer();
@@ -166,6 +168,16 @@ internal sealed class TokenServerHost : IAsyncDisposable
 
         builder.Services.AddJeffOpsAuthenticationUI();
         configure?.Invoke(builder);
+        if (!storeMaintenance)
+        {
+            // The store's maintenance waits on this host's fake clock: advancing the clock would wake a third instance beside the
+            // test's own passes (a lease race, or a sweep writing the rows a test's pass counts). Tests that drive the hosted
+            // instance pass storeMaintenance: true; the rest drive their own instances (ActivatorUtilities).
+            foreach (var descriptor in builder.Services.Where(service => service.ImplementationType == typeof(Infrastructure.Server.StoreMaintenance)).ToList())
+            {
+                builder.Services.Remove(descriptor);
+            }
+        }
         builder.Services.AddAuthorizationBuilder()
             .AddPolicy("auth.accounts.manage", policy => policy.RequireClaim("role", Operator));
 
