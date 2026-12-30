@@ -350,6 +350,9 @@ internal static partial class FederationEndpoints
     internal static string StateReturnTarget(string local)
     {
         if (local.Length <= MaxStateReturnLength) return local;
+        // The callback decides silent mode, the client and the fresh-sign-in round from this URL's own parameters (security review): a URL that
+        // carries any of them is kept whole, so a decision never changes. Only plain page navigation (no marker) is cut to its path.
+        if (local.Contains("jeffops_", StringComparison.OrdinalIgnoreCase) || local.Contains("client_id", StringComparison.OrdinalIgnoreCase)) return local;
         var cut = local.IndexOfAny(['?', '#']);
         return cut > 0 ? local[..cut] : local;
     }

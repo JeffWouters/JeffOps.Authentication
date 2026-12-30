@@ -25,3 +25,13 @@ public sealed class StateReturnTargetTests
         FederationEndpoints.StateReturnTarget(local).ShouldBe(local);
     }
 }
+
+public sealed class StateReturnTargetDecisionTests
+{
+    [Fact]
+    public void A_long_silent_return_target_is_kept_whole_so_its_decision_does_not_change()
+    {
+        var local = "/connect/authorize?jeffops_silent=1&client_id=sq-app&" + new string('z', FederationEndpoints.MaxStateReturnLength);
+        FederationEndpoints.StateReturnTarget(local).ShouldBe(local);
+    }
+}
