@@ -3,7 +3,6 @@ using JeffOps.Authentication.Infrastructure.Persistence;
 using JeffOps.Authentication.Infrastructure.Server;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using OpenIddict.EntityFrameworkCore.Models;
 using static OpenIddict.Abstractions.OpenIddictConstants;
 
@@ -222,7 +221,7 @@ public sealed class StoreMaintenanceTests
     }
 
     private static StoreMaintenance Maintenance(TokenServerHost server) =>
-        server.Services.GetServices<IHostedService>().OfType<StoreMaintenance>().Single();
+        ActivatorUtilities.CreateInstance<StoreMaintenance>(server.Services);
 
     private static async Task<int> RedeemedAsync(TokenServerHost server)
     {

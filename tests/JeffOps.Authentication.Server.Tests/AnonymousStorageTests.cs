@@ -6,7 +6,6 @@ using JeffOps.Authentication.Infrastructure.Persistence;
 using JeffOps.Authentication.Infrastructure.Server;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using OpenIddict.EntityFrameworkCore.Models;
 
 namespace JeffOps.Authentication.Server.Tests;
@@ -44,7 +43,7 @@ public sealed class AnonymousStorageTests
         (await TokenRowsAsync(host)).ShouldBeGreaterThanOrEqualTo(baseline + 2_000, "each pushed request and device code is stored");
 
         host.Time.Advance(TimeSpan.FromHours(2));
-        var maintenance = host.Services.GetServices<IHostedService>().OfType<StoreMaintenance>().Single();
+        var maintenance = ActivatorUtilities.CreateInstance<StoreMaintenance>(host.Services);
         await maintenance.SweepAsync(ct);
         await maintenance.PruneAsync(ct);
 
@@ -63,7 +62,7 @@ public sealed class AnonymousStorageTests
         body.GetProperty("expires_in").GetInt32().ShouldBeInRange(9 * 60, 10 * 60);
 
         // Not expired yet: the sweep keeps it.
-        await host.Services.GetServices<IHostedService>().OfType<StoreMaintenance>().Single().SweepAsync(ct);
+        await ActivatorUtilities.CreateInstance<StoreMaintenance>(host.Services).SweepAsync(ct);
         (await TokenRowsAsync(host)).ShouldBe(baseline + 1);
     }
 
