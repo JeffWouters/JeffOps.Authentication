@@ -100,7 +100,7 @@ internal static partial class FederationEndpoints
             [OpenIddictClientAspNetCoreConstants.Properties.ProviderName] = provider,
         })
         {
-            RedirectUri = LocalOrRoot(returnUrl),
+            RedirectUri = StateReturnTarget(LocalOrRoot(returnUrl)),
         };
 
         if (!string.IsNullOrWhiteSpace(login_hint))
@@ -339,6 +339,20 @@ internal static partial class FederationEndpoints
     /// <summary>Only local paths: a return URL pointing elsewhere would make sign-in an open redirect.</summary>
     internal static string LocalOrRoot(string? returnUrl) =>
         Abstractions.Http.LocalRedirect.OrRoot(returnUrl);
+
+    /// <summary>The longest return target kept in the sign-in state as it is; longer ones keep only their path.</summary>
+    internal const int MaxStateReturnLength = 400;
+
+    /// <summary>
+    /// The return target kept in the sign-in state, which goes to the provider inside the authorize URL. A long one (a page address with a long
+    /// query or fragment) makes that URL too long for the provider (AADSTS90015), so over the limit only the path is kept.
+    /// </summary>
+    internal static string StateReturnTarget(string local)
+    {
+        if (local.Length <= MaxStateReturnLength) return local;
+        var cut = local.IndexOfAny(['?', '#']);
+        return cut > 0 ? local[..cut] : local;
+    }
 
     [LoggerMessage(EventId = 8834, Level = LogLevel.Warning, Message = "Provider {Provider} returned no refresh token, so its sessions can't be checked again; the sign-in was refused. Grant this server offline_access at the provider.")]
     private static partial void LogNoRefreshToken(ILogger logger, string provider);
