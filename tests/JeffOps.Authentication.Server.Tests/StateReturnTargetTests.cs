@@ -35,3 +35,23 @@ public sealed class StateReturnTargetDecisionTests
         FederationEndpoints.StateReturnTarget(local).ShouldBe(local);
     }
 }
+
+public sealed class StateReturnTargetEncodedNameTests
+{
+    [Theory]
+    [InlineData("/connect/authorize?%6aeffops_silent=1&" )]
+    [InlineData("/connect/authorize?clien%74_id=sq-app&")]
+    [InlineData("/connect/authorize?JEFFOPS_SILENT=1&")]
+    public void A_percent_encoded_decision_name_keeps_the_return_target_whole(string prefix)
+    {
+        var local = prefix + new string('z', FederationEndpoints.MaxStateReturnLength);
+        FederationEndpoints.StateReturnTarget(local).ShouldBe(local);
+    }
+
+    [Fact]
+    public void A_long_plain_page_with_an_encoded_harmless_value_is_still_cut()
+    {
+        var local = "/partner?q=%41" + new string('z', FederationEndpoints.MaxStateReturnLength);
+        FederationEndpoints.StateReturnTarget(local).ShouldBe("/partner");
+    }
+}
