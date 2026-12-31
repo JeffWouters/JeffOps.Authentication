@@ -117,6 +117,7 @@ public static class AuthenticationServiceCollectionExtensions
             .AddRequirements(new AccountAudienceRequirement()));
         // One-time values (DPoP proofs, SAML assertions) are remembered in the database, so they count once across instances.
         services.TryAddSingleton<Abstractions.Replay.IReplayCache, DatabaseReplayCache>();
+        services.TryAddSingleton<Abstractions.Http.IReturnTargetStore, DatabaseReturnTargets>();
         services.TryAddSingleton<DatabaseKeyStore>();
         services.TryAddSingleton<ClientSnapshots>();
         services.TryAddSingleton<ITokenKeyProvider>(provider => provider.GetRequiredService<DatabaseKeyStore>());

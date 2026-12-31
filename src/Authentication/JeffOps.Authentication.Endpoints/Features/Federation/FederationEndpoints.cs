@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.WebUtilities;
 using JeffOps.Authentication.Abstractions.Claims;
+using JeffOps.Authentication.Abstractions.Http;
 using JeffOps.Authentication.Application;
 using JeffOps.Authentication.Application.Federation;
 using JeffOps.Authentication.Application.Features.Federation.CompleteExternalSignIn;
@@ -70,6 +71,7 @@ internal static partial class FederationEndpoints
         IEnumerable<IExternalProviderChallenge> challenges,
         IOptions<TokenServerOptions> tokenServer,
         TimeProvider time,
+        IReturnTargetStore returnTargets,
         HttpContext context)
     {
         // The return URL and login hint are kept with the sign-in's state until it completes: bounded, for anyone may start one.
@@ -101,7 +103,7 @@ internal static partial class FederationEndpoints
             [OpenIddictClientAspNetCoreConstants.Properties.ProviderName] = provider,
         })
         {
-            RedirectUri = StateReturnTarget(LocalOrRoot(returnUrl)),
+            RedirectUri = await StateReturnTargetAsync(LocalOrRoot(returnUrl), returnTargets, time, context.RequestAborted).ConfigureAwait(false),
         };
 
         if (!string.IsNullOrWhiteSpace(login_hint))
@@ -188,7 +190,8 @@ internal static partial class FederationEndpoints
         ClaimNames names,
         IOptions<TokenServerOptions> options,
         ILoggerFactory loggers,
-        TimeProvider time)
+        TimeProvider time,
+        IReturnTargetStore returnTargets)
     {
         // A provider that answers in the fragment (response_mode=fragment) leaves nothing in the request: the browser keeps the
         // fragment to itself. A page reads it and posts it back here, same-site, so the SameSite=Lax sign-in cookie comes along
@@ -199,7 +202,14 @@ internal static partial class FederationEndpoints
         }
 
         var result = await context.AuthenticateAsync(OpenIddictClientAspNetCoreDefaults.AuthenticationScheme).ConfigureAwait(false);
-        var returnUrl = LocalOrRoot(result.Properties?.RedirectUri);
+        var returnTarget = result.Properties?.RedirectUri;
+        if (returnTarget?.StartsWith(ReturnReferencePrefix, StringComparison.Ordinal) == true)
+        {
+            // The state carried a reference: the target it names is taken here, once. Unknown, used or expired: the sign-in starts again.
+            returnTarget = await returnTargets.TakeAsync(returnTarget[ReturnReferencePrefix.Length..], context.RequestAborted).ConfigureAwait(false);
+            if (returnTarget is null) return BackToLogin("/", "signin_expired");
+        }
+        var returnUrl = LocalOrRoot(returnTarget);
 
         // A silent sign-in (SilentSignIn) shows no page: whatever goes wrong, the return URL (the client's authorization
         // request, local) answers the client with an error instead of the login page.
@@ -358,12 +368,25 @@ internal static partial class FederationEndpoints
             string.Equals(key, "client_id", StringComparison.OrdinalIgnoreCase) || key.StartsWith("jeffops_", StringComparison.OrdinalIgnoreCase));
     }
 
-    internal static string StateReturnTarget(string local)
+    /// <summary>How long a sign-in's return target is kept on the server while the sign-in is at the provider.</summary>
+    internal static readonly TimeSpan ReturnTargetLifetime = TimeSpan.FromMinutes(10);
+
+    /// <summary>Marks a state return target that is a reference to a target kept on the server; the reference follows the marker.</summary>
+    internal const string ReturnReferencePrefix = "return-target:";
+
+    /// <summary>
+    /// The return target for the provider's state. A target within the limit goes as it is. A longer one that carries a decision keeps its
+    /// whole text on the server (single use, minutes), and the state carries only a reference to it: the callback then decides from exactly
+    /// what the client asked, and the provider sees a short state. A longer plain page keeps only its path.
+    /// </summary>
+    internal static async Task<string> StateReturnTargetAsync(string local, IReturnTargetStore store, TimeProvider time, CancellationToken ct)
     {
         if (local.Length <= MaxStateReturnLength) return local;
-        // The callback decides silent mode, the client and the fresh-sign-in round from this URL's own parameters (security review): a URL that
-        // carries any of them is kept whole, so a decision never changes. Only plain page navigation (no marker) is cut to its path.
-        if (CarriesDecisions(local)) return local;
+        if (CarriesDecisions(local))
+        {
+            var reference = await store.SaveAsync(local, time.GetUtcNow().Add(ReturnTargetLifetime), ct).ConfigureAwait(false);
+            return ReturnReferencePrefix + reference;
+        }
         var cut = local.IndexOfAny(['?', '#']);
         return cut > 0 ? local[..cut] : local;
     }

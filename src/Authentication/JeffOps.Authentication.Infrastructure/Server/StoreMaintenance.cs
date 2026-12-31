@@ -194,6 +194,7 @@ internal sealed partial class StoreMaintenance(
             await using var scope = scopes.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
             var replay = await DeleteAsync(db.ReplayEntries.Where(entry => entry.ExpiresAtUnixMs <= nowMs).OrderBy(entry => entry.Key), cancellationToken).ConfigureAwait(false);
+            var returnTargets = await DeleteAsync(db.ReturnTargets.Where(entry => entry.ExpiresAtUnixMs <= nowMs).OrderBy(entry => entry.Id), cancellationToken).ConfigureAwait(false);
             var external = await DeleteAsync(db.ExternalSessions.Where(entry => entry.ExpiresAtUnixMs <= nowMs).OrderBy(entry => entry.SessionId), cancellationToken).ConfigureAwait(false);
             var ended = await DeleteAsync(db.EndedSessions.Where(session => session.EndedAtUnixMs < endedBefore).OrderBy(session => session.SessionId), cancellationToken).ConfigureAwait(false);
 
@@ -210,7 +211,7 @@ internal sealed partial class StoreMaintenance(
                 db.Set<OpenIddictEntityFrameworkCoreToken>().Where(token => token.Type != null && ShortLivedTypes.Contains(token.Type)
                     && token.ExpirationDate != null && token.ExpirationDate < expiredBefore).OrderBy(token => token.Id),
                 cancellationToken).ConfigureAwait(false);
-            if (replay + external + ended + provider + shortLived > 0)
+            if (replay + returnTargets + external + ended + provider + shortLived > 0)
             {
                 LogSwept(logger, replay, external, ended, provider, shortLived);
             }
