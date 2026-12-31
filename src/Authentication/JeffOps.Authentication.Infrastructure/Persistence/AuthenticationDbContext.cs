@@ -30,9 +30,6 @@ public sealed class AuthenticationDbContext(DbContextOptions<AuthenticationDbCon
     /// <summary>One-time values seen (DPoP proofs, SAML assertions), shared by every instance of the token server.</summary>
     public DbSet<Server.ReplayEntry> ReplayEntries => Set<Server.ReplayEntry>();
 
-    /// <summary>Sign-in return targets kept while the sign-in is at an upstream provider (single use, minutes).</summary>
-    public DbSet<Server.ReturnTargetEntry> ReturnTargets => Set<Server.ReturnTargetEntry>();
-
     /// <summary>When each store maintenance pass last ran, so one instance runs it per interval.</summary>
     public DbSet<Server.MaintenanceLease> MaintenanceLeases => Set<Server.MaintenanceLease>();
 
@@ -145,20 +142,6 @@ public sealed class AuthenticationDbContext(DbContextOptions<AuthenticationDbCon
             entry.ToTable("ReplayEntries");
             entry.HasKey(entity => entity.Key);
             entry.Property(entity => entity.Key).HasMaxLength(100);
-            entry.HasIndex(entity => entity.ExpiresAtUnixMs);
-        });
-
-        modelBuilder.Entity<Server.ReturnTargetEntry>(entry =>
-        {
-            entry.ToTable("ReturnTargets");
-            entry.HasKey(entity => entity.Id);
-            entry.Property(entity => entity.Id).HasMaxLength(64);
-            // Binary, so a reference matches exactly (case-sensitively) whatever the database default; SQL Server only.
-            if (Database.ProviderName == "Microsoft.EntityFrameworkCore.SqlServer")
-            {
-                entry.Property(entity => entity.Id).UseCollation("Latin1_General_100_BIN2");
-            }
-            entry.Property(entity => entity.Target).HasMaxLength(2048);
             entry.HasIndex(entity => entity.ExpiresAtUnixMs);
         });
 

@@ -1,6 +1,6 @@
 using Microsoft.AspNetCore.WebUtilities;
 using JeffOps.Authentication.Abstractions.Claims;
-using JeffOps.Authentication.Abstractions.Http;
+using Microsoft.AspNetCore.DataProtection;
 using JeffOps.Authentication.Application;
 using JeffOps.Authentication.Application.Federation;
 using JeffOps.Authentication.Application.Features.Federation.CompleteExternalSignIn;
@@ -71,7 +71,7 @@ internal static partial class FederationEndpoints
         IEnumerable<IExternalProviderChallenge> challenges,
         IOptions<TokenServerOptions> tokenServer,
         TimeProvider time,
-        IReturnTargetStore returnTargets,
+        IDataProtectionProvider protection,
         HttpContext context)
     {
         // The return URL and login hint are kept with the sign-in's state until it completes: bounded, for anyone may start one.
@@ -98,19 +98,14 @@ internal static partial class FederationEndpoints
             return Results.Redirect(other.ChallengePath(provider, LocalOrRoot(returnUrl), login_hint));
         }
 
-        // Anyone may start one, and each costs a round trip to the provider and, for a long decision target, a stored row: bounded per
+        // Anyone may start one, and each costs a round trip to the provider and, for a long decision target, a sealed cookie: bounded per
         // address (D34) before anything is written, so a refused request stores nothing.
         if (UpstreamLimited(context, LocalOrRoot(returnUrl)) is { } limited)
         {
             return limited;
         }
 
-        var stateTarget = await StateReturnTargetAsync(LocalOrRoot(returnUrl), returnTargets, time, context.RequestAborted).ConfigureAwait(false);
-        if (stateTarget is null)
-        {
-            // The store is full or refused the target: a person is asked to try again shortly, as for a rate limit.
-            return BackToLogin(LocalOrRoot(returnUrl), "busy");
-        }
+        var stateTarget = StateReturnTarget(context, protection, time, LocalOrRoot(returnUrl));
 
         var properties = new AuthenticationProperties(new Dictionary<string, string?>
         {
@@ -167,7 +162,7 @@ internal static partial class FederationEndpoints
         }
 
         var address = Abstractions.RateLimiting.ClientAddressPartition.Key(context.Connection.RemoteIpAddress, ipv6Prefix: 48);
-        if (limiter.TryAcquire(options.UpstreamSignInsPerAddress, Abstractions.RateLimiting.RateLimitPartitions.For("upstream-signin-address", address), out var wait, refuseWhenFull: true))
+        if (limiter.TryAcquire(options.UpstreamSignInsPerAddress, Abstractions.RateLimiting.RateLimitPartitions.For("upstream-signin-address", address), out var wait))
         {
             return null;
         }
@@ -198,7 +193,7 @@ internal static partial class FederationEndpoints
         IOptions<TokenServerOptions> options,
         ILoggerFactory loggers,
         TimeProvider time,
-        IReturnTargetStore returnTargets)
+        IDataProtectionProvider protection)
     {
         // A provider that answers in the fragment (response_mode=fragment) leaves nothing in the request: the browser keeps the
         // fragment to itself. A page reads it and posts it back here, same-site, so the SameSite=Lax sign-in cookie comes along
@@ -210,10 +205,10 @@ internal static partial class FederationEndpoints
 
         var result = await context.AuthenticateAsync(OpenIddictClientAspNetCoreDefaults.AuthenticationScheme).ConfigureAwait(false);
         var returnTarget = result.Properties?.RedirectUri;
-        if (returnTarget?.StartsWith(ReturnReferencePrefix, StringComparison.Ordinal) == true)
+        if (returnTarget == ReturnTargetCookie.Marker)
         {
-            // The state carried a reference: the target it names is taken here, once. Unknown, used or expired: the sign-in starts again.
-            returnTarget = await returnTargets.TakeAsync(returnTarget[ReturnReferencePrefix.Length..], context.RequestAborted).ConfigureAwait(false);
+            // The state says the target is in the browser's cookie: it is taken here, once. Missing, changed or expired: the sign-in starts again.
+            returnTarget = ReturnTargetCookie.Take(context, protection, time);
             if (returnTarget is null) return BackToLogin("/", "signin_expired");
         }
         var returnUrl = LocalOrRoot(returnTarget);
@@ -375,24 +370,18 @@ internal static partial class FederationEndpoints
             string.Equals(key, "client_id", StringComparison.OrdinalIgnoreCase) || key.StartsWith("jeffops_", StringComparison.OrdinalIgnoreCase));
     }
 
-    /// <summary>How long a sign-in's return target is kept on the server while the sign-in is at the provider.</summary>
-    internal static readonly TimeSpan ReturnTargetLifetime = TimeSpan.FromMinutes(10);
-
-    /// <summary>Marks a state return target that is a reference to a target kept on the server; the reference follows the marker.</summary>
-    internal const string ReturnReferencePrefix = "return-target:";
-
     /// <summary>
-    /// The return target for the provider's state. A target within the limit goes as it is. A longer one that carries a decision keeps its
-    /// whole text on the server (single use, minutes), and the state carries only a reference to it: the callback then decides from exactly
-    /// what the client asked, and the provider sees a short state. A longer plain page keeps only its path.
+    /// The return target for the provider's state. A target within the limit goes as it is. A longer one that carries a decision goes into
+    /// the browser's sealed cookie (see <see cref="ReturnTargetCookie"/>), and the state carries only a marker: the callback then decides
+    /// from exactly what the client asked, and the provider sees a short state. A longer plain page keeps only its path.
     /// </summary>
-    internal static async Task<string?> StateReturnTargetAsync(string local, IReturnTargetStore store, TimeProvider time, CancellationToken ct)
+    internal static string StateReturnTarget(HttpContext context, IDataProtectionProvider protection, TimeProvider time, string local)
     {
         if (local.Length <= MaxStateReturnLength) return local;
         if (CarriesDecisions(local))
         {
-            var reference = await store.SaveAsync(local, time.GetUtcNow().Add(ReturnTargetLifetime), ct).ConfigureAwait(false);
-            return reference is null ? null : ReturnReferencePrefix + reference;
+            ReturnTargetCookie.Set(context, protection, time, local);
+            return ReturnTargetCookie.Marker;
         }
         var cut = local.IndexOfAny(['?', '#']);
         return cut > 0 ? local[..cut] : local;

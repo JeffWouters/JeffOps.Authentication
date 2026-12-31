@@ -76,8 +76,8 @@ public sealed class FederationTests
     [Fact]
     public async Task Sign_ins_started_upstream_are_limited_per_address_only_and_store_nothing()
     {
-        // A long return target is stored for an upstream sign-in, counted in the storing table; the per-address budget still applies
-        // the per-address budget holds one address, an IPv6 caller by its /48, to a few a minute (D34).
+        // A long return target travels in the browser, so nothing is stored; the per-address budget is the only limit
+        // one address, an IPv6 caller by its /48, is held to a few a minute (D34).
         await using var upstream = await StartUpstreamAsync();
         await using var downstream = await StartDownstreamAsync(
             upstream,
@@ -117,10 +117,10 @@ public sealed class FederationTests
     }
 
     [Fact]
-    public async Task A_refused_sign_in_stores_no_return_target()
+    public async Task A_refused_sign_in_sets_no_return_cookie()
     {
-        // A long return page with a decision is kept on the server (single use, minutes). A caller over the per-address limit is refused
-        // before anything is written: its request stores no row, so the limit also bounds what anonymous sign-ins can store.
+        // A long return page with a decision travels in a sealed cookie. A caller over the per-address limit is refused before anything
+        // is set: its response carries no cookie.
         await using var upstream = await StartUpstreamAsync();
         await using var downstream = await StartDownstreamAsync(
             upstream,
@@ -139,20 +139,14 @@ public sealed class FederationTests
             return await downstream.Client.SendAsync(request, TestContext.Current.CancellationToken);
         }
 
-        (await StartFromAsync("2001:db8:2:1::1")).Headers.Location!.Host.ShouldBe("upstream.test");
-        var stored = await ReturnTargetRowsAsync(downstream);
-        stored.ShouldBe(1, "the admitted sign-in keeps its target on the server");
+        var admitted = await StartFromAsync("2001:db8:2:1::1");
+        admitted.Headers.Location!.Host.ShouldBe("upstream.test");
+        admitted.Headers.TryGetValues("Set-Cookie", out var cookies).ShouldBeTrue();
+        cookies!.ShouldContain(cookie => cookie.StartsWith("JeffOps.SignInReturn=", StringComparison.Ordinal));
 
         using var busy = await StartFromAsync("2001:db8:2:ffff::1");
         busy.Headers.Location!.OriginalString.ShouldContain("error=busy");
-        (await ReturnTargetRowsAsync(downstream)).ShouldBe(stored);
-    }
-
-    private static async Task<int> ReturnTargetRowsAsync(TokenServerHost host)
-    {
-        await using var scope = host.Services.CreateAsyncScope();
-        return await scope.ServiceProvider.GetRequiredService<Infrastructure.Persistence.AuthenticationDbContext>()
-            .ReturnTargets.CountAsync(TestContext.Current.CancellationToken);
+        busy.Headers.TryGetValues("Set-Cookie", out _).ShouldBeFalse("a refused sign-in sets no return cookie");
     }
 
     [Fact]

@@ -194,7 +194,6 @@ internal sealed partial class StoreMaintenance(
             await using var scope = scopes.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
             var replay = await DeleteAsync(db.ReplayEntries.Where(entry => entry.ExpiresAtUnixMs <= nowMs).OrderBy(entry => entry.Key), cancellationToken).ConfigureAwait(false);
-            var returnTargets = await DeleteAsync(db.ReturnTargets.Where(entry => entry.ExpiresAtUnixMs <= nowMs).OrderBy(entry => entry.Id), cancellationToken).ConfigureAwait(false);
             var external = await DeleteAsync(db.ExternalSessions.Where(entry => entry.ExpiresAtUnixMs <= nowMs).OrderBy(entry => entry.SessionId), cancellationToken).ConfigureAwait(false);
             var ended = await DeleteAsync(db.EndedSessions.Where(session => session.EndedAtUnixMs < endedBefore).OrderBy(session => session.SessionId), cancellationToken).ConfigureAwait(false);
 
@@ -211,9 +210,9 @@ internal sealed partial class StoreMaintenance(
                 db.Set<OpenIddictEntityFrameworkCoreToken>().Where(token => token.Type != null && ShortLivedTypes.Contains(token.Type)
                     && token.ExpirationDate != null && token.ExpirationDate < expiredBefore).OrderBy(token => token.Id),
                 cancellationToken).ConfigureAwait(false);
-            if (replay + returnTargets + external + ended + provider + shortLived > 0)
+            if (replay + external + ended + provider + shortLived > 0)
             {
-                LogSwept(logger, replay, returnTargets, external, ended, provider, shortLived);
+                LogSwept(logger, replay, external, ended, provider, shortLived);
             }
 
             return true;
@@ -286,8 +285,8 @@ internal sealed partial class StoreMaintenance(
     [LoggerMessage(EventId = 8802, Level = LogLevel.Error, Message = "Pruning the token store failed; retrying at the next interval.")]
     private static partial void LogFailed(ILogger logger, Exception exception);
 
-    [LoggerMessage(EventId = 8803, Level = LogLevel.Debug, Message = "Deleted {Replay} expired replay entries, {ReturnTargets} expired return targets, {External} expired external sessions, {Ended} old ended sessions, {Provider} provider sessions and {ShortLived} expired short-lived tokens.")]
-    private static partial void LogSwept(ILogger logger, int replay, int returnTargets, int external, int ended, int provider, int shortLived);
+    [LoggerMessage(EventId = 8803, Level = LogLevel.Debug, Message = "Deleted {Replay} expired replay entries, {External} expired external sessions, {Ended} old ended sessions, {Provider} provider sessions and {ShortLived} expired short-lived tokens.")]
+    private static partial void LogSwept(ILogger logger, int replay, int external, int ended, int provider, int shortLived);
 
     [LoggerMessage(EventId = 8804, Level = LogLevel.Error, Message = "Deleting expired replay entries and sessions failed; retrying at the next pass.")]
     private static partial void LogSweepFailed(ILogger logger, Exception exception);
