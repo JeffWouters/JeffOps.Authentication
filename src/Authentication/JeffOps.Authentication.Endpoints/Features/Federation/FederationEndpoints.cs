@@ -167,7 +167,7 @@ internal static partial class FederationEndpoints
         }
 
         var address = Abstractions.RateLimiting.ClientAddressPartition.Key(context.Connection.RemoteIpAddress, ipv6Prefix: 48);
-        if (limiter.TryAcquire(options.UpstreamSignInsPerAddress, Abstractions.RateLimiting.RateLimitPartitions.For("upstream-signin-address", address), out var wait))
+        if (limiter.TryAcquire(options.UpstreamSignInsPerAddress, Abstractions.RateLimiting.RateLimitPartitions.For("upstream-signin-address", address), out var wait, refuseWhenFull: true))
         {
             return null;
         }

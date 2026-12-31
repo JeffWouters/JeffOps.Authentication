@@ -76,8 +76,8 @@ public sealed class FederationTests
     [Fact]
     public async Task Sign_ins_started_upstream_are_limited_per_address_only_and_store_nothing()
     {
-        // Nothing is stored for an upstream sign-in (its state travels with the browser), so there is no budget across
-        // addresses for a few callers to use up; one address, an IPv6 caller by its /48, is held to a few a minute (D34).
+        // A long return target is stored for an upstream sign-in, counted in the storing table; the per-address budget still applies
+        // the per-address budget holds one address, an IPv6 caller by its /48, to a few a minute (D34).
         await using var upstream = await StartUpstreamAsync();
         await using var downstream = await StartDownstreamAsync(
             upstream,

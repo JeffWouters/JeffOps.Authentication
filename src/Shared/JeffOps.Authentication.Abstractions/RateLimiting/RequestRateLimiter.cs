@@ -85,8 +85,8 @@ public sealed class RateLimitOptions
 
     /// <summary>
     /// Sign-ins started at an upstream provider (<c>signin/{provider}</c>) from one address, an IPv6 caller counted by its /48.
-    /// Nothing is stored for them (the state travels with the browser), so there is no limit across addresses that a few
-    /// callers could use up for everyone. Default: 10 a minute.
+    /// A long return target is stored for them (the state carries a reference). The limit counts them in the storing table, and a new address is refused when that table is full.
+    /// Default: 10 a minute.
     /// </summary>
     public RateLimit UpstreamSignInsPerAddress { get; set; } = new(10, TimeSpan.FromMinutes(1));
 
