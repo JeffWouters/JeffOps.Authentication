@@ -194,6 +194,23 @@ public sealed class FederationTests
     }
 
     [Fact]
+    public async Task A_silent_sign_in_with_a_long_decision_target_keeps_the_provider_state_short()
+    {
+        // A silent sign-in (jeffops_silent) is a decision too: its long target travels in the browser, not in the provider state.
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream);
+        using var browser = new Browser(downstream);
+        var target = "/?jeffops_silent=1&x=" + new string('a', 700);
+
+        var challenge = await browser.GetAsync(downstream, $"signin/upstream?returnUrl={Uri.EscapeDataString(target)}");
+        challenge.Headers.Location!.Host.ShouldBe("upstream.test");
+        var state = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(challenge.Headers.Location.Query)["state"].ToString();
+        state.Length.ShouldBeLessThan(2000, "the silent long target is in the cookie, not in the provider state");
+        challenge.Headers.TryGetValues("Set-Cookie", out var cookies).ShouldBeTrue();
+        cookies!.ShouldContain(cookie => cookie.StartsWith(JeffOps.Authentication.Endpoints.Features.Federation.ReturnTargetCookie.NamePrefix, StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task A_provider_s_answer_signs_in_once_without_a_stored_state()
     {
         await using var upstream = await StartUpstreamAsync();
