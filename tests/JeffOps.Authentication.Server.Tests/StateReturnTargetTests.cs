@@ -147,20 +147,35 @@ public sealed class StateReturnTargetTests
     }
 
     [Fact]
-    public void A_target_too_long_to_seal_into_a_cookie_is_not_set_and_the_path_is_kept()
+    public void A_decision_target_too_long_to_seal_is_refused_not_sent_without_its_decisions()
     {
         var huge = "/?jeffops_x=1&" + new string('h', 4000);
         var context = new DefaultHttpContext();
 
         ReturnTargetCookie.Set(context, Protection, TimeProvider.System, ReturnTargetCookie.NewNonce(), huge).ShouldBeFalse();
         context.Response.Headers.ContainsKey("Set-Cookie").ShouldBeFalse();
-        FederationEndpoints.StateReturnTarget(new DefaultHttpContext(), Protection, TimeProvider.System, huge).ShouldBe("/");
+        FederationEndpoints.StateReturnTarget(new DefaultHttpContext(), Protection, TimeProvider.System, huge).ShouldBeNull();
     }
 
-    private static string Nonce(string state)
+    [Fact]
+    public void A_new_sign_in_replaces_the_other_return_cookies_in_the_browser()
     {
-        state.ShouldStartWith(ReturnTargetCookie.Marker);
-        return state[ReturnTargetCookie.Marker.Length..];
+        var older = ReturnTargetCookie.NewNonce();
+        var request = new DefaultHttpContext();
+        request.Request.Headers.Cookie = ReturnTargetCookie.NameFor(older) + "=stale";
+        var context = new DefaultHttpContext();
+        context.Request.Headers.Cookie = request.Request.Headers.Cookie;
+
+        ReturnTargetCookie.Set(context, Protection, TimeProvider.System, ReturnTargetCookie.NewNonce(), "/?jeffops_x=1").ShouldBeTrue();
+
+        context.Response.Headers["Set-Cookie"].ToString().ShouldContain(ReturnTargetCookie.NameFor(older) + "=;", customMessage: "the older return cookie is deleted");
+    }
+
+    private static string Nonce(string? state)
+    {
+        var marked = state.ShouldNotBeNull();
+        marked.ShouldStartWith(ReturnTargetCookie.Marker);
+        return marked[ReturnTargetCookie.Marker.Length..];
     }
 
     private static string CookieValue(HttpContext context, string nonce)

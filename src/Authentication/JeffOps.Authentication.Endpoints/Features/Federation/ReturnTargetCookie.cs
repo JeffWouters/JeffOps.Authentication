@@ -47,7 +47,18 @@ internal static class ReturnTargetCookie
         var expires = time.GetUtcNow().Add(Lifetime);
         var sealedValue = protection.CreateProtector(Purpose).Protect($"{expires.ToUnixTimeMilliseconds()}|{nonce}|{target}");
         if (sealedValue.Length > MaxSealedLength) return false;
-        context.Response.Cookies.Append(NameFor(nonce), sealedValue, Options(context, expires));
+
+        // One return cookie per browser: a new sign-in replaces the others (an earlier one, still at the provider, starts again). So a
+        // browser can't collect cookies until its request headers are too large; the most any sign-in start adds is one cookie.
+        var name = NameFor(nonce);
+        foreach (var existing in context.Request.Cookies.Keys)
+        {
+            if (existing.StartsWith(NamePrefix, StringComparison.Ordinal) && existing != name)
+            {
+                context.Response.Cookies.Delete(existing, Options(context, null));
+            }
+        }
+        context.Response.Cookies.Append(name, sealedValue, Options(context, expires));
         return true;
     }
 

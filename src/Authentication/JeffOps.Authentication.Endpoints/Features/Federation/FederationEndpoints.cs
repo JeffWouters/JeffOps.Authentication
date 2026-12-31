@@ -106,6 +106,7 @@ internal static partial class FederationEndpoints
         }
 
         var stateTarget = StateReturnTarget(context, protection, time, LocalOrRoot(returnUrl));
+        if (stateTarget is null) return TooLong();
 
         var properties = new AuthenticationProperties(new Dictionary<string, string?>
         {
@@ -381,16 +382,14 @@ internal static partial class FederationEndpoints
     /// the browser's sealed cookie (see <see cref="ReturnTargetCookie"/>), and the state carries only a marker: the callback then decides
     /// from exactly what the client asked, and the provider sees a short state. A longer plain page keeps only its path.
     /// </summary>
-    internal static string StateReturnTarget(HttpContext context, IDataProtectionProvider protection, TimeProvider time, string local)
+    internal static string? StateReturnTarget(HttpContext context, IDataProtectionProvider protection, TimeProvider time, string local)
     {
         if (local.Length <= MaxStateReturnLength) return local;
         if (CarriesDecisions(local))
         {
+            // Null when the target can't be sealed: the challenge is refused, never sent without its decisions.
             var nonce = ReturnTargetCookie.NewNonce();
-            if (ReturnTargetCookie.Set(context, protection, time, nonce, local))
-            {
-                return ReturnTargetCookie.Marker + nonce;
-            }
+            return ReturnTargetCookie.Set(context, protection, time, nonce, local) ? ReturnTargetCookie.Marker + nonce : null;
         }
         var cut = local.IndexOfAny(['?', '#']);
         return cut > 0 ? local[..cut] : local;
