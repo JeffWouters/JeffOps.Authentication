@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Claims;
 using JeffOps.Authentication.Abstractions.Claims;
+using JeffOps.Authentication.Endpoints.Features.Federation;
 using JeffOps.Authentication.Application;
 using JeffOps.Authentication.Application.Federation;
 using JeffOps.Authentication.Application.Sessions;
@@ -76,8 +77,8 @@ public sealed class FederationTests
     [Fact]
     public async Task Sign_ins_started_upstream_are_limited_per_address_only_and_store_nothing()
     {
-        // Nothing is stored for an upstream sign-in (its state travels with the browser), so there is no budget across
-        // addresses for a few callers to use up; one address, an IPv6 caller by its /48, is held to a few a minute (D34).
+        // A long return target travels in the browser, so nothing is stored; the per-address budget is the only limit
+        // one address, an IPv6 caller by its /48, is held to a few a minute (D34).
         await using var upstream = await StartUpstreamAsync();
         await using var downstream = await StartDownstreamAsync(
             upstream,
@@ -114,6 +115,82 @@ public sealed class FederationTests
 
         downstream.Time.Advance(TimeSpan.FromMinutes(1));
         (await StartFromAsync("2001:db8:1:ffff::1")).Headers.Location!.Host.ShouldBe("upstream.test");
+    }
+
+    [Fact]
+    public async Task A_refused_sign_in_sets_no_return_cookie()
+    {
+        // A long return page with a decision travels in a sealed cookie. A caller over the per-address limit is refused before anything
+        // is set: its response carries no cookie.
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(
+            upstream,
+            new()
+            {
+                ["JeffOps:TokenServer:Federation:OpenRegistration"] = "true",
+                ["JeffOps:RateLimiting:UpstreamSignInsPerAddress:PermitLimit"] = "1",
+            },
+            configure: builder => builder.Services.AddTransient<Microsoft.AspNetCore.Hosting.IStartupFilter, RateLimitTests.AddressFromHeaderFilter>());
+        var longReturn = Uri.EscapeDataString("/?jeffops_silent=1&x=" + new string('z', 600));
+
+        async Task<HttpResponseMessage> StartFromAsync(string address)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"signin/upstream?returnUrl={longReturn}");
+            request.Headers.Add(RateLimitTests.AddressHeader, address);
+            return await downstream.Client.SendAsync(request, TestContext.Current.CancellationToken);
+        }
+
+        var admitted = await StartFromAsync("2001:db8:2:1::1");
+        admitted.Headers.Location!.Host.ShouldBe("upstream.test");
+        admitted.Headers.TryGetValues("Set-Cookie", out var cookies).ShouldBeTrue();
+        cookies!.ShouldContain(cookie => cookie.StartsWith(ReturnTargetCookie.NamePrefix, StringComparison.Ordinal));
+
+        using var busy = await StartFromAsync("2001:db8:2:ffff::1");
+        busy.Headers.Location!.OriginalString.ShouldContain("error=busy");
+        busy.Headers.TryGetValues("Set-Cookie", out _).ShouldBeFalse("a refused sign-in sets no return cookie");
+    }
+
+    [Fact]
+    public async Task A_long_step_up_target_that_carries_decisions_keeps_the_provider_url_short_and_returns_to_it()
+    {
+        // The step-up return target carries decisions, so it can't be cut to its path; it is stored and the provider URL
+        // carries a reference. Entra rejects a long query string (AADSTS90015), so this guards the URL length end to end.
+        await using var upstream = await StartUpstreamAsync();
+        await using var downstream = await StartDownstreamAsync(upstream);
+        var lin = await upstream.CreateAccountAsync("lin@upstream.example");
+        var target = $"/done?jeffops_signed_in_after={downstream.Time.GetUtcNow().ToUnixTimeSeconds()}&jeffops_note={new string('x', 700)}";
+        using var browser = new Browser(downstream);
+
+        // Baseline: the same fresh sign-in with a short target. Only the state is compared: the step-up parameters
+        // (prompt, max_age) are the same for both, and the state is where the return target travels.
+        var shortTarget = $"/done?jeffops_signed_in_after={downstream.Time.GetUtcNow().ToUnixTimeSeconds()}";
+        var baseline = await browser.GetAsync(downstream, $"signin/upstream?returnUrl={Uri.EscapeDataString(shortTarget)}");
+        var challenge = await browser.GetAsync(downstream, $"signin/upstream?returnUrl={Uri.EscapeDataString(target)}");
+        challenge.StatusCode.ShouldBe(HttpStatusCode.Redirect, await challenge.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        challenge.Headers.Location!.Host.ShouldBe("upstream.test");
+        var state = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(challenge.Headers.Location.Query)["state"].ToString();
+        var baselineState = Microsoft.AspNetCore.WebUtilities.QueryHelpers.ParseQuery(baseline.Headers.Location!.Query)["state"].ToString();
+        var added = state.Length - baselineState.Length;
+        added.ShouldBeLessThan(120, $"state grew {added} chars; the long target should travel as a short reference, not as its text");
+
+        // The provider got prompt=login: the older session doesn't count, so it asks the user to sign in again.
+        using var atUpstream = new Browser(upstream);
+        Uri? answer;
+        using (var authorize = new HttpRequestMessage(HttpMethod.Get, challenge.Headers.Location.PathAndQuery.TrimStart('/')))
+        {
+            authorize.Headers.Add(HeaderSignIn.Header, $"{lin.Id}|pwd,mfa|{upstream.Time.GetUtcNow().AddHours(-1).ToUnixTimeSeconds()}");
+            var asked = await atUpstream.SendAsync(authorize);
+            asked.Headers.Location!.OriginalString.ShouldStartWith("/login?returnUrl=", customMessage: "the provider asks the user to authenticate again");
+            var again = Uri.UnescapeDataString(asked.Headers.Location.OriginalString["/login?returnUrl=".Length..]);
+            using var resumed = new HttpRequestMessage(HttpMethod.Get, again.TrimStart('/'));
+            resumed.Headers.Add(HeaderSignIn.Header, $"{lin.Id}|pwd,mfa|{upstream.Time.GetUtcNow().ToUnixTimeSeconds()}");
+            var code = await atUpstream.SendAsync(resumed);
+            code.Headers.Location!.ToString().ShouldStartWith("https://localhost/signin/callback/upstream");
+            answer = code.Headers.Location;
+        }
+
+        var back = await BackFromProviderAsync(downstream, browser, answer);
+        back.Headers.Location!.OriginalString.ShouldBe(target, "the sign-in returns to the stored target, once");
     }
 
     [Fact]

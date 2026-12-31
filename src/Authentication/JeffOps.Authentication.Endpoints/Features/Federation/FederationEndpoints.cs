@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.WebUtilities;
 using JeffOps.Authentication.Abstractions.Claims;
+using Microsoft.AspNetCore.DataProtection;
 using JeffOps.Authentication.Application;
 using JeffOps.Authentication.Application.Federation;
 using JeffOps.Authentication.Application.Features.Federation.CompleteExternalSignIn;
@@ -70,6 +71,7 @@ internal static partial class FederationEndpoints
         IEnumerable<IExternalProviderChallenge> challenges,
         IOptions<TokenServerOptions> tokenServer,
         TimeProvider time,
+        IDataProtectionProvider protection,
         HttpContext context)
     {
         // The return URL and login hint are kept with the sign-in's state until it completes: bounded, for anyone may start one.
@@ -96,12 +98,22 @@ internal static partial class FederationEndpoints
             return Results.Redirect(other.ChallengePath(provider, LocalOrRoot(returnUrl), login_hint));
         }
 
+        // Anyone may start one, and each costs a round trip to the provider and, for a long decision target, a sealed cookie: bounded per
+        // address (D34) before anything is written, so a refused request stores nothing.
+        if (UpstreamLimited(context, LocalOrRoot(returnUrl)) is { } limited)
+        {
+            return limited;
+        }
+
+        var stateTarget = StateReturnTarget(context, protection, time, LocalOrRoot(returnUrl));
+        if (stateTarget is null) return TooLong();
+
         var properties = new AuthenticationProperties(new Dictionary<string, string?>
         {
             [OpenIddictClientAspNetCoreConstants.Properties.ProviderName] = provider,
         })
         {
-            RedirectUri = StateReturnTarget(LocalOrRoot(returnUrl)),
+            RedirectUri = stateTarget,
         };
 
         if (!string.IsNullOrWhiteSpace(login_hint))
@@ -137,13 +149,6 @@ internal static partial class FederationEndpoints
             {
                 properties.Parameters[Parameters.Claims] = AuthenticationContexts.EntraClaimsParameter(contexts);
             }
-        }
-
-        // Anyone may start one, and each costs a round trip to the provider: bounded per address (D34). Nothing is stored for
-        // it, so there is no budget across addresses for a few callers to use up. Tenant providers keep their state in a cookie.
-        if (UpstreamLimited(context, LocalOrRoot(returnUrl)) is { } limited)
-        {
-            return limited;
         }
 
         return Results.Challenge(properties, [OpenIddictClientAspNetCoreDefaults.AuthenticationScheme]);
@@ -188,7 +193,8 @@ internal static partial class FederationEndpoints
         ClaimNames names,
         IOptions<TokenServerOptions> options,
         ILoggerFactory loggers,
-        TimeProvider time)
+        TimeProvider time,
+        IDataProtectionProvider protection)
     {
         // A provider that answers in the fragment (response_mode=fragment) leaves nothing in the request: the browser keeps the
         // fragment to itself. A page reads it and posts it back here, same-site, so the SameSite=Lax sign-in cookie comes along
@@ -199,7 +205,20 @@ internal static partial class FederationEndpoints
         }
 
         var result = await context.AuthenticateAsync(OpenIddictClientAspNetCoreDefaults.AuthenticationScheme).ConfigureAwait(false);
-        var returnUrl = LocalOrRoot(result.Properties?.RedirectUri);
+        var returnTarget = result.Properties?.RedirectUri;
+        if (returnTarget?.StartsWith(ReturnTargetCookie.Marker, StringComparison.Ordinal) == true)
+        {
+            // The state names this sign-in's nonce: the target sealed under that nonce is taken here, once. Missing, changed, expired or
+            // sealed for another sign-in: the sign-in starts again.
+            returnTarget = ReturnTargetCookie.Take(context, protection, time, returnTarget[ReturnTargetCookie.Marker.Length..]);
+            if (returnTarget is null)
+            {
+                // Logged like any failed sign-in (AZ-3): a missing, changed or expired return cookie is a sign-in that did not complete.
+                SecurityEvents.SignInFailed(SecurityEvents.Logger(loggers), "-", SecurityEvents.UnknownClient, "-", "return_target_missing", silent: false);
+                return BackToLogin("/", "signin_expired");
+            }
+        }
+        var returnUrl = LocalOrRoot(returnTarget);
 
         // A silent sign-in (SilentSignIn) shows no page: whatever goes wrong, the return URL (the client's authorization
         // request, local) answers the client with an error instead of the login page.
@@ -358,12 +377,20 @@ internal static partial class FederationEndpoints
             string.Equals(key, "client_id", StringComparison.OrdinalIgnoreCase) || key.StartsWith("jeffops_", StringComparison.OrdinalIgnoreCase));
     }
 
-    internal static string StateReturnTarget(string local)
+    /// <summary>
+    /// The return target for the provider's state. A target within the limit goes as it is. A longer one that carries a decision goes into
+    /// the browser's sealed cookie (see <see cref="ReturnTargetCookie"/>), and the state carries only a marker: the callback then decides
+    /// from exactly what the client asked, and the provider sees a short state. A longer plain page keeps only its path.
+    /// </summary>
+    internal static string? StateReturnTarget(HttpContext context, IDataProtectionProvider protection, TimeProvider time, string local)
     {
         if (local.Length <= MaxStateReturnLength) return local;
-        // The callback decides silent mode, the client and the fresh-sign-in round from this URL's own parameters (security review): a URL that
-        // carries any of them is kept whole, so a decision never changes. Only plain page navigation (no marker) is cut to its path.
-        if (CarriesDecisions(local)) return local;
+        if (CarriesDecisions(local))
+        {
+            // Null when the target can't be sealed: the challenge is refused, never sent without its decisions.
+            var nonce = ReturnTargetCookie.NewNonce();
+            return ReturnTargetCookie.Set(context, protection, time, nonce, local) ? ReturnTargetCookie.Marker + nonce : null;
+        }
         var cut = local.IndexOfAny(['?', '#']);
         return cut > 0 ? local[..cut] : local;
     }
