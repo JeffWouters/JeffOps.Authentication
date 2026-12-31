@@ -210,7 +210,12 @@ internal static partial class FederationEndpoints
             // The state names this sign-in's nonce: the target sealed under that nonce is taken here, once. Missing, changed, expired or
             // sealed for another sign-in: the sign-in starts again.
             returnTarget = ReturnTargetCookie.Take(context, protection, time, returnTarget[ReturnTargetCookie.Marker.Length..]);
-            if (returnTarget is null) return BackToLogin("/", "signin_expired");
+            if (returnTarget is null)
+            {
+                // Logged like any failed sign-in (AZ-3): a missing, changed or expired return cookie is a sign-in that did not complete.
+                SecurityEvents.SignInFailed(SecurityEvents.Logger(loggers), "-", SecurityEvents.UnknownClient, "-", "return_target_missing", silent: false);
+                return BackToLogin("/", "signin_expired");
+            }
         }
         var returnUrl = LocalOrRoot(returnTarget);
 
