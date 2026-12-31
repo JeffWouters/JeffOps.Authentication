@@ -213,7 +213,7 @@ internal sealed partial class StoreMaintenance(
                 cancellationToken).ConfigureAwait(false);
             if (replay + returnTargets + external + ended + provider + shortLived > 0)
             {
-                LogSwept(logger, replay, external, ended, provider, shortLived);
+                LogSwept(logger, replay, returnTargets, external, ended, provider, shortLived);
             }
 
             return true;
@@ -286,8 +286,8 @@ internal sealed partial class StoreMaintenance(
     [LoggerMessage(EventId = 8802, Level = LogLevel.Error, Message = "Pruning the token store failed; retrying at the next interval.")]
     private static partial void LogFailed(ILogger logger, Exception exception);
 
-    [LoggerMessage(EventId = 8803, Level = LogLevel.Debug, Message = "Deleted {Replay} expired replay entries, {External} expired external sessions, {Ended} old ended sessions, {Provider} provider sessions and {ShortLived} expired short-lived tokens.")]
-    private static partial void LogSwept(ILogger logger, int replay, int external, int ended, int provider, int shortLived);
+    [LoggerMessage(EventId = 8803, Level = LogLevel.Debug, Message = "Deleted {Replay} expired replay entries, {ReturnTargets} expired return targets, {External} expired external sessions, {Ended} old ended sessions, {Provider} provider sessions and {ShortLived} expired short-lived tokens.")]
+    private static partial void LogSwept(ILogger logger, int replay, int returnTargets, int external, int ended, int provider, int shortLived);
 
     [LoggerMessage(EventId = 8804, Level = LogLevel.Error, Message = "Deleting expired replay entries and sessions failed; retrying at the next pass.")]
     private static partial void LogSweepFailed(ILogger logger, Exception exception);

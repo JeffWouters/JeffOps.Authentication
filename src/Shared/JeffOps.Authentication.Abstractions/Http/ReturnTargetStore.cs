@@ -7,8 +7,11 @@ namespace JeffOps.Authentication.Abstractions.Http;
 /// </summary>
 public interface IReturnTargetStore
 {
-    /// <summary>Keeps <paramref name="target"/> until <paramref name="expiresAt"/> and returns the reference that names it.</summary>
-    ValueTask<string> SaveAsync(string target, DateTimeOffset expiresAt, CancellationToken cancellationToken);
+    /// <summary>
+    /// Keeps <paramref name="target"/> until <paramref name="expiresAt"/> and returns the reference that names it; null when the store
+    /// refuses (a target over the input limit, or the store is full of unexpired targets).
+    /// </summary>
+    ValueTask<string?> SaveAsync(string target, DateTimeOffset expiresAt, CancellationToken cancellationToken);
 
     /// <summary>Returns the target the reference names, and removes it so it can't be taken again; null when unknown, used or expired.</summary>
     ValueTask<string?> TakeAsync(string reference, CancellationToken cancellationToken);

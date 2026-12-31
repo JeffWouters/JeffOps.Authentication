@@ -12,7 +12,7 @@ using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 namespace JeffOps.Authentication.Persistence.SqlServer.Migrations
 {
     [DbContext(typeof(AuthenticationDbContext))]
-    [Migration("20261231154358_AddReturnTargets")]
+    [Migration("20261231155733_AddReturnTargets")]
     partial class AddReturnTargets
     {
         /// <inheritdoc />
@@ -315,7 +315,8 @@ namespace JeffOps.Authentication.Persistence.SqlServer.Migrations
                 {
                     b.Property<string>("Id")
                         .HasMaxLength(64)
-                        .HasColumnType("nvarchar(64)");
+                        .HasColumnType("nvarchar(64)")
+                        .UseCollation("Latin1_General_100_BIN2");
 
                     b.Property<long>("ExpiresAtUnixMs")
                         .HasColumnType("bigint");

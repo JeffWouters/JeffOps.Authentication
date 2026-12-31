@@ -16,7 +16,7 @@ public sealed class ReturnTargetStoreTests
         // A second instance of the store, as another replica of the token server would have.
         var otherReplica = (IReturnTargetStore)ActivatorUtilities.CreateInstance(host.Services, replica.GetType());
         const string target = "/connect/authorize?jeffops_silent=1&client_id=sq-app";
-        var reference = await replica.SaveAsync(target, host.Time.GetUtcNow().AddMinutes(10), ct);
+        var reference = (await replica.SaveAsync(target, host.Time.GetUtcNow().AddMinutes(10), ct)).ShouldNotBeNull();
 
         var takes = await Task.WhenAll(Enumerable.Range(0, 8).Select(index =>
             (index % 2 == 0 ? replica : otherReplica).TakeAsync(reference, ct).AsTask()));
@@ -30,7 +30,7 @@ public sealed class ReturnTargetStoreTests
         await using var host = await TokenServerHost.StartAsync();
         var ct = TestContext.Current.CancellationToken;
         var store = host.Services.GetRequiredService<IReturnTargetStore>();
-        var reference = await store.SaveAsync("/connect/authorize?jeffops_silent=1", host.Time.GetUtcNow().AddMinutes(10), ct);
+        var reference = (await store.SaveAsync("/connect/authorize?jeffops_silent=1", host.Time.GetUtcNow().AddMinutes(10), ct)).ShouldNotBeNull();
 
         host.Time.Advance(TimeSpan.FromMinutes(11));
 

@@ -11,11 +11,11 @@ internal sealed class MemoryReturnTargets : IReturnTargetStore
 
     public int Saved => _targets.Count;
 
-    public ValueTask<string> SaveAsync(string target, DateTimeOffset expiresAt, CancellationToken cancellationToken)
+    public ValueTask<string?> SaveAsync(string target, DateTimeOffset expiresAt, CancellationToken cancellationToken)
     {
         var id = Guid.NewGuid().ToString("N");
         _targets[id] = target;
-        return ValueTask.FromResult(id);
+        return ValueTask.FromResult<string?>(id);
     }
 
     public ValueTask<string?> TakeAsync(string reference, CancellationToken cancellationToken) =>
@@ -58,7 +58,7 @@ public sealed class StateReturnTargetTests
         var local = "/connect/authorize?jeffops_silent=1&client_id=sq-app&" + new string('z', FederationEndpoints.MaxStateReturnLength);
         var store = new MemoryReturnTargets();
 
-        var state = await FederationEndpoints.StateReturnTargetAsync(local, store, Clock, CancellationToken.None);
+        var state = (await FederationEndpoints.StateReturnTargetAsync(local, store, Clock, CancellationToken.None)).ShouldNotBeNull();
 
         state.ShouldStartWith(FederationEndpoints.ReturnReferencePrefix);
         state.Length.ShouldBeLessThan(FederationEndpoints.MaxStateReturnLength);
@@ -71,7 +71,7 @@ public sealed class StateReturnTargetTests
     {
         var local = "/connect/authorize?client_id=sq-app&" + new string('z', FederationEndpoints.MaxStateReturnLength);
         var store = new MemoryReturnTargets();
-        var state = await FederationEndpoints.StateReturnTargetAsync(local, store, Clock, CancellationToken.None);
+        var state = (await FederationEndpoints.StateReturnTargetAsync(local, store, Clock, CancellationToken.None)).ShouldNotBeNull();
         var reference = state[FederationEndpoints.ReturnReferencePrefix.Length..];
 
         (await store.TakeAsync(reference, CancellationToken.None)).ShouldBe(local);
@@ -89,7 +89,7 @@ public sealed class StateReturnTargetEncodedNameTests
     {
         var local = prefix + new string('z', FederationEndpoints.MaxStateReturnLength);
         var store = new MemoryReturnTargets();
-        var state = await FederationEndpoints.StateReturnTargetAsync(local, store, TimeProvider.System, CancellationToken.None);
+        var state = (await FederationEndpoints.StateReturnTargetAsync(local, store, TimeProvider.System, CancellationToken.None)).ShouldNotBeNull();
         state.ShouldStartWith(FederationEndpoints.ReturnReferencePrefix);
     }
 

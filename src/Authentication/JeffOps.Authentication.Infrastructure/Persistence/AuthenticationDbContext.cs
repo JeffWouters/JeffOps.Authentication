@@ -153,6 +153,11 @@ public sealed class AuthenticationDbContext(DbContextOptions<AuthenticationDbCon
             entry.ToTable("ReturnTargets");
             entry.HasKey(entity => entity.Id);
             entry.Property(entity => entity.Id).HasMaxLength(64);
+            // Binary, so a reference matches exactly (case-sensitively) whatever the database default; SQL Server only.
+            if (Database.ProviderName == "Microsoft.EntityFrameworkCore.SqlServer")
+            {
+                entry.Property(entity => entity.Id).UseCollation("Latin1_General_100_BIN2");
+            }
             entry.Property(entity => entity.Target).HasMaxLength(2048);
             entry.HasIndex(entity => entity.ExpiresAtUnixMs);
         });

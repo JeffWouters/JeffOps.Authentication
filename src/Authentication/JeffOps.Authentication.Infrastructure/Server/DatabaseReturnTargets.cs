@@ -41,14 +41,24 @@ internal sealed class DatabaseReturnTargets(IServiceScopeFactory scopes, TimePro
 {
     private const int ReferenceBytes = 32;
 
-    public async ValueTask<string> SaveAsync(string target, DateTimeOffset expiresAt, CancellationToken cancellationToken)
+    /// <summary>The most unexpired targets kept at once, across every address: a bound on what anonymous sign-ins can store.</summary>
+    internal const int MaxOutstanding = 10_000;
+
+    public async ValueTask<string?> SaveAsync(string target, DateTimeOffset expiresAt, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(target);
-        var id = Convert.ToBase64String(RandomNumberGenerator.GetBytes(ReferenceBytes))
-            .Replace('+', '-').Replace('/', '_').TrimEnd('=');
+        if (target.Length > Abstractions.Http.SignInInputLimits.MaxReturnUrlLength) return null;
+        var now = time.GetUtcNow().ToUnixTimeMilliseconds();
 
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<AuthenticationDbContext>();
+        if (await db.ReturnTargets.CountAsync(entry => entry.ExpiresAtUnixMs > now, cancellationToken).ConfigureAwait(false) >= MaxOutstanding)
+        {
+            return null;
+        }
+
+        var id = Convert.ToBase64String(RandomNumberGenerator.GetBytes(ReferenceBytes))
+            .Replace('+', '-').Replace('/', '_').TrimEnd('=');
         db.ReturnTargets.Add(new ReturnTargetEntry(id, target, expiresAt.ToUnixTimeMilliseconds()));
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
         return id;

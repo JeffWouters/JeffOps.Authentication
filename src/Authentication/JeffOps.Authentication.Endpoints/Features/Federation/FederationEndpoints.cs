@@ -98,12 +98,26 @@ internal static partial class FederationEndpoints
             return Results.Redirect(other.ChallengePath(provider, LocalOrRoot(returnUrl), login_hint));
         }
 
+        // Anyone may start one, and each costs a round trip to the provider and, for a long decision target, a stored row: bounded per
+        // address (D34) before anything is written, so a refused request stores nothing.
+        if (UpstreamLimited(context, LocalOrRoot(returnUrl)) is { } limited)
+        {
+            return limited;
+        }
+
+        var stateTarget = await StateReturnTargetAsync(LocalOrRoot(returnUrl), returnTargets, time, context.RequestAborted).ConfigureAwait(false);
+        if (stateTarget is null)
+        {
+            // The store is full or refused the target: a person is asked to try again shortly, as for a rate limit.
+            return BackToLogin(LocalOrRoot(returnUrl), "busy");
+        }
+
         var properties = new AuthenticationProperties(new Dictionary<string, string?>
         {
             [OpenIddictClientAspNetCoreConstants.Properties.ProviderName] = provider,
         })
         {
-            RedirectUri = await StateReturnTargetAsync(LocalOrRoot(returnUrl), returnTargets, time, context.RequestAborted).ConfigureAwait(false),
+            RedirectUri = stateTarget,
         };
 
         if (!string.IsNullOrWhiteSpace(login_hint))
@@ -139,13 +153,6 @@ internal static partial class FederationEndpoints
             {
                 properties.Parameters[Parameters.Claims] = AuthenticationContexts.EntraClaimsParameter(contexts);
             }
-        }
-
-        // Anyone may start one, and each costs a round trip to the provider: bounded per address (D34). Nothing is stored for
-        // it, so there is no budget across addresses for a few callers to use up. Tenant providers keep their state in a cookie.
-        if (UpstreamLimited(context, LocalOrRoot(returnUrl)) is { } limited)
-        {
-            return limited;
         }
 
         return Results.Challenge(properties, [OpenIddictClientAspNetCoreDefaults.AuthenticationScheme]);
@@ -379,13 +386,13 @@ internal static partial class FederationEndpoints
     /// whole text on the server (single use, minutes), and the state carries only a reference to it: the callback then decides from exactly
     /// what the client asked, and the provider sees a short state. A longer plain page keeps only its path.
     /// </summary>
-    internal static async Task<string> StateReturnTargetAsync(string local, IReturnTargetStore store, TimeProvider time, CancellationToken ct)
+    internal static async Task<string?> StateReturnTargetAsync(string local, IReturnTargetStore store, TimeProvider time, CancellationToken ct)
     {
         if (local.Length <= MaxStateReturnLength) return local;
         if (CarriesDecisions(local))
         {
             var reference = await store.SaveAsync(local, time.GetUtcNow().Add(ReturnTargetLifetime), ct).ConfigureAwait(false);
-            return ReturnReferencePrefix + reference;
+            return reference is null ? null : ReturnReferencePrefix + reference;
         }
         var cut = local.IndexOfAny(['?', '#']);
         return cut > 0 ? local[..cut] : local;
