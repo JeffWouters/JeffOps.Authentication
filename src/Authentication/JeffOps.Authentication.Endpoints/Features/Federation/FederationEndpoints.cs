@@ -205,10 +205,11 @@ internal static partial class FederationEndpoints
 
         var result = await context.AuthenticateAsync(OpenIddictClientAspNetCoreDefaults.AuthenticationScheme).ConfigureAwait(false);
         var returnTarget = result.Properties?.RedirectUri;
-        if (returnTarget == ReturnTargetCookie.Marker)
+        if (returnTarget?.StartsWith(ReturnTargetCookie.Marker, StringComparison.Ordinal) == true)
         {
-            // The state says the target is in the browser's cookie: it is taken here, once. Missing, changed or expired: the sign-in starts again.
-            returnTarget = ReturnTargetCookie.Take(context, protection, time);
+            // The state names this sign-in's nonce: the target sealed under that nonce is taken here, once. Missing, changed, expired or
+            // sealed for another sign-in: the sign-in starts again.
+            returnTarget = ReturnTargetCookie.Take(context, protection, time, returnTarget[ReturnTargetCookie.Marker.Length..]);
             if (returnTarget is null) return BackToLogin("/", "signin_expired");
         }
         var returnUrl = LocalOrRoot(returnTarget);
@@ -380,8 +381,11 @@ internal static partial class FederationEndpoints
         if (local.Length <= MaxStateReturnLength) return local;
         if (CarriesDecisions(local))
         {
-            ReturnTargetCookie.Set(context, protection, time, local);
-            return ReturnTargetCookie.Marker;
+            var nonce = ReturnTargetCookie.NewNonce();
+            if (ReturnTargetCookie.Set(context, protection, time, nonce, local))
+            {
+                return ReturnTargetCookie.Marker + nonce;
+            }
         }
         var cut = local.IndexOfAny(['?', '#']);
         return cut > 0 ? local[..cut] : local;

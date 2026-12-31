@@ -35,16 +35,18 @@ public sealed class StateReturnTargetTests
     }
 
     [Fact]
-    public void A_long_decision_target_goes_into_a_sealed_cookie_and_the_state_carries_only_a_marker()
+    public void A_long_decision_target_goes_into_a_sealed_cookie_named_by_the_state_nonce()
     {
         var local = "/connect/authorize?jeffops_silent=1&client_id=sq-app&" + new string('z', FederationEndpoints.MaxStateReturnLength);
         var context = new DefaultHttpContext();
 
-        FederationEndpoints.StateReturnTarget(context, Protection, TimeProvider.System, local).ShouldBe(ReturnTargetCookie.Marker);
-        var value = CookieValue(context);
+        var state = FederationEndpoints.StateReturnTarget(context, Protection, TimeProvider.System, local);
+        state.ShouldStartWith(ReturnTargetCookie.Marker);
+        var nonce = state[ReturnTargetCookie.Marker.Length..];
+        var value = CookieValue(context, nonce);
         value.ShouldNotContain("jeffops_silent", customMessage: "the target is sealed, not readable in the cookie");
 
-        ReturnTargetCookie.Take(RequestWith(value), Protection, TimeProvider.System).ShouldBe(local);
+        ReturnTargetCookie.Take(RequestWith(value, nonce), Protection, TimeProvider.System, nonce).ShouldBe(local);
     }
 
     [Fact]
@@ -52,11 +54,46 @@ public sealed class StateReturnTargetTests
     {
         var local = "/?jeffops_signed_in_after=1&" + new string('q', FederationEndpoints.MaxStateReturnLength);
         var context = new DefaultHttpContext();
-        FederationEndpoints.StateReturnTarget(context, Protection, TimeProvider.System, local);
-        var callback = RequestWith(CookieValue(context));
+        var nonce = Nonce(FederationEndpoints.StateReturnTarget(context, Protection, TimeProvider.System, local));
+        var callback = RequestWith(CookieValue(context, nonce), nonce);
 
-        ReturnTargetCookie.Take(callback, Protection, TimeProvider.System).ShouldBe(local);
-        callback.Response.Headers["Set-Cookie"].ToString().ShouldContain(ReturnTargetCookie.Name + "=;", customMessage: "the callback deletes the cookie");
+        ReturnTargetCookie.Take(callback, Protection, TimeProvider.System, nonce).ShouldBe(local);
+        callback.Response.Headers["Set-Cookie"].ToString().ShouldContain(ReturnTargetCookie.NameFor(nonce) + "=;", customMessage: "the callback deletes the cookie");
+    }
+
+    [Fact]
+    public void Two_sign_ins_in_one_browser_each_take_their_own_target()
+    {
+        var first = "/?jeffops_a=1&" + new string('a', FederationEndpoints.MaxStateReturnLength);
+        var second = "/?jeffops_b=1&" + new string('b', FederationEndpoints.MaxStateReturnLength);
+        var firstContext = new DefaultHttpContext();
+        var secondContext = new DefaultHttpContext();
+        var firstNonce = Nonce(FederationEndpoints.StateReturnTarget(firstContext, Protection, TimeProvider.System, first));
+        var secondNonce = Nonce(FederationEndpoints.StateReturnTarget(secondContext, Protection, TimeProvider.System, second));
+
+        // Both cookies are in the browser: the callback for the first sign-in takes its own target, and the second one takes its own.
+        var cookies = $"{ReturnTargetCookie.NameFor(firstNonce)}={CookieValue(firstContext, firstNonce)}; {ReturnTargetCookie.NameFor(secondNonce)}={CookieValue(secondContext, secondNonce)}";
+        var callbackFirst = new DefaultHttpContext();
+        callbackFirst.Request.Headers.Cookie = cookies;
+        ReturnTargetCookie.Take(callbackFirst, Protection, TimeProvider.System, firstNonce).ShouldBe(first);
+
+        var callbackSecond = new DefaultHttpContext();
+        callbackSecond.Request.Headers.Cookie = cookies;
+        ReturnTargetCookie.Take(callbackSecond, Protection, TimeProvider.System, secondNonce).ShouldBe(second);
+    }
+
+    [Fact]
+    public void A_sealed_target_planted_under_another_sign_ins_cookie_name_is_refused()
+    {
+        var victimNonce = ReturnTargetCookie.NewNonce();
+        var attackerNonce = ReturnTargetCookie.NewNonce();
+        var attackerContext = new DefaultHttpContext();
+        ReturnTargetCookie.Set(attackerContext, Protection, TimeProvider.System, attackerNonce, "/?jeffops_evil=1&" + new string('e', 50));
+
+        // The attacker's sealed value is placed under the victim's cookie name: the nonce inside doesn't match the victim's state.
+        var callback = RequestWith(CookieValue(attackerContext, attackerNonce), victimNonce);
+
+        ReturnTargetCookie.Take(callback, Protection, TimeProvider.System, victimNonce).ShouldBeNull();
     }
 
     [Fact]
@@ -64,19 +101,20 @@ public sealed class StateReturnTargetTests
     {
         var local = "/?jeffops_x=1&" + new string('q', FederationEndpoints.MaxStateReturnLength);
         var context = new DefaultHttpContext();
-        FederationEndpoints.StateReturnTarget(context, Protection, TimeProvider.System, local);
-        var value = CookieValue(context);
+        var nonce = Nonce(FederationEndpoints.StateReturnTarget(context, Protection, TimeProvider.System, local));
+        var value = CookieValue(context, nonce);
         var changed = value[..^4] + (value.EndsWith("AAAA", StringComparison.Ordinal) ? "BBBB" : "AAAA");
 
-        ReturnTargetCookie.Take(RequestWith(changed), Protection, TimeProvider.System).ShouldBeNull();
+        ReturnTargetCookie.Take(RequestWith(changed, nonce), Protection, TimeProvider.System, nonce).ShouldBeNull();
     }
 
     [Fact]
     public void A_cookie_sealed_for_another_purpose_is_refused()
     {
-        var foreign = Protection.CreateProtector("some.other.purpose").Protect("9999999999999|/?jeffops_x=1");
+        var nonce = ReturnTargetCookie.NewNonce();
+        var foreign = Protection.CreateProtector("some.other.purpose").Protect($"9999999999999|{nonce}|/?jeffops_x=1");
 
-        ReturnTargetCookie.Take(RequestWith(foreign), Protection, TimeProvider.System).ShouldBeNull();
+        ReturnTargetCookie.Take(RequestWith(foreign, nonce), Protection, TimeProvider.System, nonce).ShouldBeNull();
     }
 
     [Fact]
@@ -85,30 +123,58 @@ public sealed class StateReturnTargetTests
         var clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
         var local = "/?jeffops_x=1&" + new string('q', FederationEndpoints.MaxStateReturnLength);
         var context = new DefaultHttpContext();
-        FederationEndpoints.StateReturnTarget(context, Protection, clock, local);
+        var nonce = Nonce(FederationEndpoints.StateReturnTarget(context, Protection, clock, local));
 
         clock.Advance(ReturnTargetCookie.Lifetime + TimeSpan.FromSeconds(1));
 
-        ReturnTargetCookie.Take(RequestWith(CookieValue(context)), Protection, clock).ShouldBeNull();
+        ReturnTargetCookie.Take(RequestWith(CookieValue(context, nonce), nonce), Protection, clock, nonce).ShouldBeNull();
     }
 
     [Fact]
     public void A_missing_cookie_is_refused()
     {
-        ReturnTargetCookie.Take(new DefaultHttpContext(), Protection, TimeProvider.System).ShouldBeNull();
+        ReturnTargetCookie.Take(new DefaultHttpContext(), Protection, TimeProvider.System, ReturnTargetCookie.NewNonce()).ShouldBeNull();
     }
 
-    private static string CookieValue(HttpContext context)
+    [Fact]
+    public void The_cookie_is_scoped_to_the_sign_in_path_under_the_path_base()
     {
+        var context = new DefaultHttpContext();
+        context.Request.PathBase = new PathString("/auth");
+        ReturnTargetCookie.Set(context, Protection, TimeProvider.System, ReturnTargetCookie.NewNonce(), "/?jeffops_x=1").ShouldBeTrue();
+
+        context.Response.Headers["Set-Cookie"].ToString().ShouldContain("path=/auth/signin");
+    }
+
+    [Fact]
+    public void A_target_too_long_to_seal_into_a_cookie_is_not_set_and_the_path_is_kept()
+    {
+        var huge = "/?jeffops_x=1&" + new string('h', 4000);
+        var context = new DefaultHttpContext();
+
+        ReturnTargetCookie.Set(context, Protection, TimeProvider.System, ReturnTargetCookie.NewNonce(), huge).ShouldBeFalse();
+        context.Response.Headers.ContainsKey("Set-Cookie").ShouldBeFalse();
+        FederationEndpoints.StateReturnTarget(new DefaultHttpContext(), Protection, TimeProvider.System, huge).ShouldBe("/");
+    }
+
+    private static string Nonce(string state)
+    {
+        state.ShouldStartWith(ReturnTargetCookie.Marker);
+        return state[ReturnTargetCookie.Marker.Length..];
+    }
+
+    private static string CookieValue(HttpContext context, string nonce)
+    {
+        var name = ReturnTargetCookie.NameFor(nonce) + "=";
         var setCookie = context.Response.Headers["Set-Cookie"].ToString();
-        var start = setCookie.IndexOf(ReturnTargetCookie.Name + "=", StringComparison.Ordinal) + ReturnTargetCookie.Name.Length + 1;
+        var start = setCookie.IndexOf(name, StringComparison.Ordinal) + name.Length;
         return setCookie[start..setCookie.IndexOf(';', start)];
     }
 
-    private static HttpContext RequestWith(string value)
+    private static HttpContext RequestWith(string value, string nonce)
     {
         var context = new DefaultHttpContext();
-        context.Request.Headers.Cookie = ReturnTargetCookie.Name + "=" + value;
+        context.Request.Headers.Cookie = ReturnTargetCookie.NameFor(nonce) + "=" + value;
         return context;
     }
 }

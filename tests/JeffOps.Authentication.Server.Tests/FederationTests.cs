@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Claims;
 using JeffOps.Authentication.Abstractions.Claims;
+using JeffOps.Authentication.Endpoints.Features.Federation;
 using JeffOps.Authentication.Application;
 using JeffOps.Authentication.Application.Federation;
 using JeffOps.Authentication.Application.Sessions;
@@ -142,7 +143,7 @@ public sealed class FederationTests
         var admitted = await StartFromAsync("2001:db8:2:1::1");
         admitted.Headers.Location!.Host.ShouldBe("upstream.test");
         admitted.Headers.TryGetValues("Set-Cookie", out var cookies).ShouldBeTrue();
-        cookies!.ShouldContain(cookie => cookie.StartsWith("JeffOps.SignInReturn=", StringComparison.Ordinal));
+        cookies!.ShouldContain(cookie => cookie.StartsWith(ReturnTargetCookie.NamePrefix, StringComparison.Ordinal));
 
         using var busy = await StartFromAsync("2001:db8:2:ffff::1");
         busy.Headers.Location!.OriginalString.ShouldContain("error=busy");
